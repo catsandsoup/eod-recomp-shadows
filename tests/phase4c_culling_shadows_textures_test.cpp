@@ -4,6 +4,7 @@
 #include "detail_fov_policy.h"
 #include "platform/display_rect.h"
 #include "render/plume_budget.h"
+#include "render/sun_cascades.h"
 #include "render/world_visibility.h"
 
 #include <cmath>
@@ -357,6 +358,112 @@ void test_bug025_shadow_and_display_target_coverage_scales_1_to_8() {
     CHECK(native::display_spare_matches_target(640u * sc_5k, 512u * sc_5k, 640u, 512u, sc_5k));
 }
 
+// 7. Real-Time Sun Cascades & Multi-Tower Night Stadium Atlas invariants
+void test_realtime_sun_cascades_and_night_atlas() {
+    using namespace native::sun_cascades;
+    // (a) Texel-snapping invariance: tiny sub-texel camera shifts must keep quantized center on texel grid
+    const Vec3 sun_mid{0.35, 0.80, -0.48};
+    const View v0 = make_view({10.0, 2.0, 20.0}, {0.0, 0.0, 1.0}, sun_mid, 2048);
+    const double step0 = 2.0 * v0.box[0].radius / 2048.0;
+    CHECK(std::fabs(v0.box[0].radius - kNearRadius) < 1e-6);
+    CHECK(std::fabs(v0.box[1].radius - kFarRadius) < 1e-6);
+    for (int k = 0; k < 2; ++k) {
+        const double q = v0.box[0].center[k] / step0;
+        CHECK(std::fabs(q - std::round(q)) < 1e-6);
+    }
+
+    // (b) Low-sun sunset 1.5x depth extension so long grazing shadows never clip
+    const Vec3 sun_dusk{0.92, 0.22, -0.32};
+    const View vd = make_view({10.0, 2.0, 20.0}, {0.0, 0.0, 1.0}, sun_dusk, 2048);
+    CHECK(vd.box[0].half_depth > v0.box[0].half_depth * 1.45);
+    CHECK(vd.box[1].half_depth > v0.box[1].half_depth * 1.45);
+
+    // (c) Cascade 1 amortization + instant 0-stale-frame invalidation on teleport, camera cut, sun move & split-screen pane switch
+    CascadeHistory hist{};
+    bool cut = false;
+    const int32_t sc_full[4] = {0, 0, 639, 447};
+    const int32_t sc_p2[4]   = {0, 224, 639, 447};
+    CHECK(should_update_far_cascade(0, {0, 2, 0}, {0, 0, 1}, sun_mid, hist, cut, sc_full));
+    CHECK(cut);
+    hist.valid = true;
+    // Stationary next odd frame -> amortized skip
+    CHECK(!should_update_far_cascade(1, {0.2, 2, 0.2}, {0, 0, 1}, sun_mid, hist, cut, sc_full));
+    CHECK(!cut);
+    // Even frame -> scheduled update
+    CHECK(should_update_far_cascade(2, {0.4, 2, 0.4}, {0, 0, 1}, sun_mid, hist, cut, sc_full));
+    CHECK(!cut);
+    // Teleport >10m -> instant invalidation even on odd frame
+    CHECK(should_update_far_cascade(3, {25.0, 2, 0.4}, {0, 0, 1}, sun_mid, hist, cut, sc_full));
+    CHECK(cut);
+    // Look-back 90 deg flip -> instant invalidation
+    CHECK(should_update_far_cascade(5, {25.0, 2, 0.4}, {1, 0, 0}, sun_mid, hist, cut, sc_full));
+    CHECK(cut);
+    // Split-screen viewport switch (P1 -> P2) -> instant invalidation
+    CHECK(should_update_far_cascade(7, {25.0, 2, 0.4}, {1, 0, 0}, sun_mid, hist, cut, sc_p2));
+    CHECK(cut);
+
+    // (d) Night Stadium multi-tower selection: picks 4 angularly-separated towers around arena
+    std::vector<Vec3> stadium = {
+        { 35, 22,  35}, { 38, 22,  34}, // cluster NE (should pick only 1)
+        {-36, 22,  34},                 // NW
+        { 34, 22, -36},                 // SE
+        {-35, 22, -35},                 // SW
+        { 90, 24,  90},                 // far outer
+    };
+    const auto picked = select_night_towers({0, 2, 0}, {0, 0, 1}, stadium, 1024);
+    CHECK(picked.size() == 4u);
+    for (size_t i = 0; i < picked.size(); ++i) {
+        CHECK(picked[i].toward_light[1] > 0.20); // +Y UP toward elevated stadium tower
+        CHECK(picked[i].weight > 0.15 && picked[i].weight <= 1.0);
+        for (size_t j = i + 1; j < picked.size(); ++j) {
+            // Ensure chosen towers are on distinct sides (crossing angles!)
+            const Vec3 hi = unit({picked[i].toward_light[0], 0.0, picked[i].toward_light[2]});
+            const Vec3 hj = unit({picked[j].toward_light[0], 0.0, picked[j].toward_light[2]});
+            CHECK(dot(hi, hj) < 0.65);
+        }
+    }
+
+    // (e) GAP 2: Top-down orthographic Sky-Visibility roof occlusion invariants
+    const SkyVisBox svb = make_sky_vis_box({15.3, 4.2, -22.7}, kSkyVisResolution, kSkyVisRadius);
+    const double sv_step = 2.0 * svb.radius / static_cast<double>(svb.resolution);
+    CHECK(std::fabs(svb.cx / sv_step - std::round(svb.cx / sv_step)) < 1e-6);
+    CHECK(std::fabs(svb.cz / sv_step - std::round(svb.cz / sv_step)) < 1e-6);
+
+    // Amortization (every 4 frames) + instant invalidation on teleport, track gen change, or event mask change
+    SkyVisHistory svh{};
+    bool sv_inv = false;
+    CHECK(should_update_sky_vis(0, {0, 2, 0}, 1, 0xFFu, svh, sv_inv));
+    CHECK(sv_inv);
+    CHECK(!should_update_sky_vis(1, {0.5, 2, 0.5}, 1, 0xFFu, svh, sv_inv));
+    CHECK(!sv_inv);
+    CHECK(!should_update_sky_vis(2, {1.0, 2, 1.0}, 1, 0xFFu, svh, sv_inv));
+    CHECK(!should_update_sky_vis(3, {1.5, 2, 1.5}, 1, 0xFFu, svh, sv_inv));
+    CHECK(should_update_sky_vis(4, {2.0, 2, 2.0}, 1, 0xFFu, svh, sv_inv));
+    CHECK(!sv_inv);
+    // Teleport >12m -> instant invalidation even on non-multiple-of-4 frame
+    CHECK(should_update_sky_vis(5, {30.0, 2, 2.0}, 1, 0xFFu, svh, sv_inv));
+    CHECK(sv_inv);
+    // Track generation change -> instant invalidation
+    CHECK(should_update_sky_vis(6, {30.0, 2, 2.0}, 2, 0xFFu, svh, sv_inv));
+    CHECK(sv_inv);
+
+    // Ortho projection maps world_y = top_y to z=0.0 and lower roofs to deeper z (LESS_EQUAL keeps highest roof!)
+    const float id_m[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    float sv_rows[3][4] = {};
+    CHECK(sky_vis_caster_rows(svb, id_m, {svb.cx - 5.0, 4.0, svb.cz - 5.0}, {svb.cx + 5.0, 10.0, svb.cz + 5.0}, sv_rows));
+    // Roof at y=10 maps to smaller depth than floor at y=4
+    const float z_roof = sv_rows[2][1] * 10.0f + sv_rows[2][3];
+    const float z_floor = sv_rows[2][1] * 4.0f + sv_rows[2][3];
+    CHECK(z_roof > 0.0f && z_roof < z_floor && z_floor < 1.0f);
+    // Far out-of-bounds building is culled cleanly
+    CHECK(!sky_vis_caster_rows(svb, id_m, {svb.cx + 300.0, 0.0, svb.cz}, {svb.cx + 320.0, 10.0, svb.cz + 10.0}, sv_rows));
+
+    // Roof occlusion curve: open sky = 1.0, solid roof 4m above car = ~0.14, distant cliff 40m above = 1.0
+    CHECK(std::fabs(eval_roof_sky_visibility(2.0, 2.2) - 1.0) < 1e-6);
+    CHECK(eval_roof_sky_visibility(2.0, 6.0) < 0.20 && eval_roof_sky_visibility(2.0, 6.0) > 0.10);
+    CHECK(std::fabs(eval_roof_sky_visibility(2.0, 40.0) - 1.0) < 1e-6);
+}
+
 }  // namespace
 
 int main() {
@@ -366,6 +473,7 @@ int main() {
     test_player_car_max_res_textures();
     test_edge_and_invalid_inputs();
     test_bug025_shadow_and_display_target_coverage_scales_1_to_8();
+    test_realtime_sun_cascades_and_night_atlas();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "phase4c_culling_shadows_textures_test: %d failures\n", g_failures);

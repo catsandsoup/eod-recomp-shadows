@@ -46,6 +46,28 @@ bool look_available();
 bool toggle_look();
 bool look_modern();
 bool sun_cascades_enabled();  // opt-in for the validated ordered scene path
+
+// Live QA lab hooks for Native Plume Classic real-time shadows (zero remaster/modern coupling).
+struct ShadowLabStats {
+    uint64_t passes = 0;
+    uint64_t frame = 0;
+    uint32_t width = 0, height = 0, resolution = 0;
+    int debug_mode = 0; // 0=Final, 1=Cascade/AO Debug Mask, 2=Contact+GTAO Only, 3=Stock PS2 Classic A/B
+    bool is_day = true;
+    bool cut_invalidated = false;
+    bool far_updated = true;
+    float sun_dir[3] = {0, -1, 0};
+    float opacity = 0.0f;
+    uint32_t near_world = 0, near_queue = 0, far_world = 0, far_queue = 0;
+    uint32_t night_tower_count = 0;
+    uint64_t suppressed_ps2_shadows = 0;
+    uint64_t suppressed_fake_shadows = 0;
+    double cpu_ms = 0.0;
+};
+void shadow_debug_set(int mode);
+int shadow_debug_get();
+void shadow_sun_set(bool enabled, const float dir[3]);
+ShadowLabStats shadow_lab_stats();
 // Prepare native pipelines after GS device creation and before the guest starts.
 bool prepare();
 // Release all cached Plume surface wrappers/framebuffers after vkQueueWaitIdle before GS target recreation.

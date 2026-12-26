@@ -44,8 +44,13 @@ SUN_ENTRIES = [
     ("vs_sun_caster", "vs"),
     ("vs_sun_caster_ate", "vs"),
     ("ps_sun_caster_ate", "ps"),
+    ("vs_gbuf", "vs"),
+    ("ps_gbuf", "ps"),
+    ("vs_gbuf_ate", "vs"),
+    ("ps_gbuf_ate", "ps"),
     ("vs_sun_receiver", "vs"),
     ("ps_sun_receiver", "ps"),
+    ("ps_sun_composite", "ps"),
 ]
 MENU_SRC = os.path.join(ROOT, "runtime", "render", "menu_model.hlsl")
 MENU_OUT = os.path.join(ROOT, "runtime", "render", "menu_model_spv.inc")

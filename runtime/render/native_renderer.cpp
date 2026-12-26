@@ -355,33 +355,58 @@ struct SunCaster {
     plume::RenderDescriptorSet *ate_set = nullptr;
     uint64_t vertex_offset, index_offset;
     uint32_t vertex_bytes, index_count, kind;
+    uint8_t surface_kind = 1; // 1=matte dynamic prop/tire/interior, 2=car body/painted metal
+    bool is_prelit = false;
+};
+
+struct SunDynLight {
+    float pos[3];
+    float radius;
+    float col[3];
+    float intensity;
 };
 
 struct SunView {
     Packet camera{}, shadow{};
     uint64_t color_image = 0, depth_image = 0, xy = 0;
     uint64_t color_ownership = 0, depth_ownership = 0;
+    int32_t sc[4] = {0, 0, 639, 447};
     Target target{};
     sun_cascades::Vec3 sun{};
     bool have_sun = false, valid = false, prepared = false, armed = false;
     std::vector<SunCaster> casters;
+    std::vector<SunDynLight> dyn_lights;
 
     void reset() {
         valid = have_sun = prepared = armed = false;
+        sc[0] = 0; sc[1] = 0; sc[2] = 639; sc[3] = 447;
         casters.clear();
+        dyn_lights.clear();
     }
 };
 
 struct SunMaps {
     bool attempted = false;
-    std::unique_ptr<plume::RenderTexture> depth[2];
-    std::unique_ptr<plume::RenderFramebuffer> framebuffer[2];
-    std::unique_ptr<plume::RenderPipelineLayout> caster_layout, caster_ate_layout, receiver_layout;
-    std::unique_ptr<plume::RenderPipeline> caster_pipeline, caster_ate_pipeline, receiver_pipeline, mask_pipeline;
-    std::unique_ptr<plume::RenderTexture> scene_color, scene_depth, shadow_mask;
-    std::unique_ptr<plume::RenderDescriptorSet> receiver_set;
-    std::unique_ptr<plume::RenderFramebuffer> scene_framebuffer, mask_fb;
+    std::unique_ptr<plume::RenderTexture> depth[2], sky_vis_depth;
+    std::unique_ptr<plume::RenderFramebuffer> framebuffer[2], sky_vis_fb;
+    std::unique_ptr<plume::RenderPipelineLayout> caster_layout, caster_ate_layout, gbuf_layout, gbuf_ate_layout, receiver_layout, composite_layout;
+    std::unique_ptr<plume::RenderPipeline> caster_pipeline, caster_ate_pipeline, gbuf_pipeline, gbuf_ate_pipeline, receiver_pipeline, mask_pipeline, composite_pipeline;
+    std::unique_ptr<plume::RenderTexture> scene_color, scene_depth, shadow_mask, ao_mask, gi_mask, albedo_copy, gbuf_normal, gbuf_depth;
+    std::unique_ptr<plume::RenderBuffer> night_ubo;
+    std::unique_ptr<plume::RenderDescriptorSet> receiver_set, composite_set;
+    std::unique_ptr<plume::RenderFramebuffer> scene_framebuffer, mask_fb, gbuf_fb;
     uint64_t color_image = 0, depth_image = 0;
+    sun_cascades::CascadeHistory cascade_history{};
+    sun_cascades::View cached_far_view{};
+    sun_cascades::SkyVisHistory sky_vis_history{};
+    sun_cascades::SkyVisBox cached_sky_vis{};
+    bool last_is_day = true;
+    struct CachedTower { float pos[3]; float radius; float weight; };
+    std::vector<CachedTower> last_night_towers;
+    std::vector<SunDynLight> dyn_lights_cur;
+    std::vector<SunDynLight> dyn_lights_prev;
+    uint64_t suppressed_ps2_shadows = 0;
+    uint64_t suppressed_fake_shadows = 0;
     uint64_t mask_valid_vb = ~0ull;
     uint32_t size[2] = {}, mask_size[2] = {}, mask_scale = 1;
     uint32_t resolution = sun_cascades::kResolution;
@@ -443,6 +468,13 @@ struct Renderer {
         uint64_t ib_bytes = 0;
         std::vector<std::unique_ptr<Texture>> textures;
         std::vector<uint8_t> tex_additive;
+        std::vector<uint8_t> tex_fake_shadow;
+        std::vector<uint8_t> tex_non_caster;
+        float ground_rgb[3] = {0.26f, 0.21f, 0.16f};
+        float sky_top_rgb[3] = {0.22f, 0.42f, 0.80f};
+        float sky_hor_rgb[3] = {0.58f, 0.68f, 0.82f};
+        bool has_cooked_sky = false;
+        uint32_t last_event_mask = 0xFFFFFFFFu;
         std::vector<CookedDraw> draws;
         uint64_t frames_drawn = 0;
         uint64_t total_objects_tested = 0;
@@ -2579,30 +2611,137 @@ bool same_scene_camera(const Packet &a, const Packet &b) {
            std::memcmp(a.viewport, b.viewport, sizeof a.viewport) == 0;
 }
 
+void observe_dynamic_light(const Item &it) {
+    const Packet &p = it.p;
+    SunMaps &maps = g_r.sun_maps;
+    if (!it.mesh || !it.mesh->cpu || it.second) return;
+    if (maps.dyn_lights_cur.size() >= 32) return;
+
+    const Material *mat = it.tex && it.tex->mat >= 0 ? &g_mats[static_cast<size_t>(it.tex->mat)] : nullptr;
+    const uint32_t blend_cls = it.pipeline & 15u;
+    const bool is_add = (it.pipeline & K_GENERIC)
+        ? ((((it.pipeline >> 20) & 3u) == 0u) && (((it.pipeline >> 18) & 3u) == 1u))
+        : (blend_cls == B_ADD || blend_cls == B_DST_ADD);
+
+    auto push_merged = [&](float wx, float wy, float wz, float rad, float r, float g, float b, float inten) {
+        if (!std::isfinite(wx) || !std::isfinite(wy) || !std::isfinite(wz)) return;
+        for (auto &dl : maps.dyn_lights_cur) {
+            const float dx = dl.pos[0] - wx, dy = dl.pos[1] - wy, dz = dl.pos[2] - wz;
+            if (dx * dx + dy * dy + dz * dz < 6.25f) { // merge within 2.5m
+                dl.intensity = std::min(dl.intensity + inten * 0.35f, 5.0f);
+                dl.radius = std::max(dl.radius, rad);
+                return;
+            }
+        }
+        if (maps.dyn_lights_cur.size() < 32) {
+            maps.dyn_lights_cur.push_back({{wx, wy, wz}, rad, {r, g, b}, inten});
+        }
+    };
+
+    if (p.kind == KIND_PARTICLE || p.kind == KIND_SPRITE) {
+        const bool is_fire = (mat && (mat->cls == C_VFX_FIRE || mat->cls == C_VFX_SPARK || mat->emissive)) || is_add;
+        if (!is_fire) return;
+        const auto &bbs = it.mesh->cpu->billboards;
+        if (!bbs.empty()) {
+            const size_t step = std::max<size_t>(1, bbs.size() / 8);
+            for (size_t i = 0; i < bbs.size(); i += step) {
+                const auto &bb = bbs[i];
+                if (bb.rgba[3] < 8 && !is_add) continue;
+                const float r = float(bb.rgba[0]) / 128.0f;
+                const float g = float(bb.rgba[1]) / 128.0f;
+                const float b = float(bb.rgba[2]) / 128.0f;
+                const float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                const bool is_fire_mat = mat && (mat->cls == C_VFX_FIRE || mat->cls == C_VFX_SPARK);
+                if (!is_fire_mat && lum < 0.25f) continue;
+                float cr = 1.00f, cg = 0.44f, cb = 0.10f;
+                float rad = std::clamp(bb.radius * 5.5f + 5.5f, 6.5f, 11.5f);
+                float inten = std::clamp(bb.radius * 2.5f + 2.4f, 2.4f, 4.2f);
+                if (r > g * 1.45f && r > b * 1.65f) {
+                    cr = 1.00f; cg = 0.14f; cb = 0.06f; // localized red flashing / brake light
+                    rad = 6.2f; inten = 2.0f;
+                } else if (b > r * 1.45f && b > g * 1.25f) {
+                    cr = 0.16f; cg = 0.42f; cb = 1.00f; // emergency police blue
+                    rad = 7.5f; inten = 2.4f;
+                }
+                push_merged(bb.center[0], bb.center[1], bb.center[2], rad, cr, cg, cb, inten);
+            }
+        }
+        return;
+    }
+
+    if ((p.kind == KIND_QUEUE || p.kind == KIND_IMMEDIATE) &&
+        ((mat && (mat->emissive || mat->cls == C_VFX_FIRE || mat->cls == C_VFX_SPARK)) || is_add)) {
+        // Small emissive/additive vehicle light & exhaust flame meshes (bus roof/tail warning lights, exhaust backfires)
+        const auto &b = it.mesh->sun_bounds;
+        const double max_ext = std::max({b.extent[0], b.extent[1], b.extent[2]});
+        if (max_ext > 2.4 || max_ext < 0.01) return;
+        const float lx = float(b.center[0]), ly = float(b.center[1]), lz = float(b.center[2]);
+        const float wx = p.model[0] * lx + p.model[1] * ly + p.model[2] * lz + p.model[3];
+        const float wy = p.model[4] * lx + p.model[5] * ly + p.model[6] * lz + p.model[7];
+        const float wz = p.model[8] * lx + p.model[9] * ly + p.model[10] * lz + p.model[11];
+        float cr = 1.00f, cg = 0.44f, cb = 0.10f; // warm exhaust/fire default
+        float rad = 8.0f, inten = 3.0f;
+        if (mat && mat->emissive && mat->cls != C_VFX_FIRE) {
+            cr = 1.00f; cg = 0.16f; cb = 0.06f; // localized red/amber bus warning/tail light
+            rad = 6.2f; inten = 1.9f;
+        }
+        push_merged(wx, wy, wz, rad, cr, cg, cb, inten);
+    }
+}
+
 void observe_sun_caster(const Item &it, const Target &target, const gs::hw::NativeSurfaces &surface) {
     const Packet &p = it.p;
     SunView &view = g_r.sun_view;
     const uint64_t xy = static_cast<uint32_t>(it.ox * 16) | (static_cast<uint64_t>(it.oy * 16) << 32);
-    const bool fullscreen = it.sc[0] == 0 && it.sc[1] == 0 && it.sc[2] == 639 && it.sc[3] == 447;
+    // Support 1P fullscreen (640x448) AND 2P/4P split-screen viewports (e.g. 640x224, 320x224).
+    const bool valid_view = (it.sc[2] - it.sc[0] >= 120) && (it.sc[3] - it.sc[1] >= 100);
+    const bool same_sc = view.sc[0] == it.sc[0] && view.sc[1] == it.sc[1] &&
+                         view.sc[2] == it.sc[2] && view.sc[3] == it.sc[3];
     const bool same_source = view.color_image == surface.color && view.depth_image == surface.depth &&
                              view.color_ownership == surface.color_ownership && view.depth_ownership == surface.depth_ownership;
-    const bool same_view = same_source && view.target == target && view.xy == xy && fullscreen &&
+    const bool same_view = same_source && view.target == target && view.xy == xy && valid_view && same_sc &&
                            same_scene_camera(view.camera, p);
     // Every later depth writer to the armed target must use the receiver's camera.
     if (view.armed && (it.pipeline & 0x40) && !same_view) {
         view.reset();
         return;
     }
-    if ((p.kind != KIND_QUEUE && p.kind != KIND_WORLD) || it.second || !surface.depth)
+    if ((p.kind != KIND_QUEUE && p.kind != KIND_WORLD) || !surface.depth)
         return;
+    const bool is_car_body_prog = (p.kind == KIND_QUEUE && p.program == 0x2E0);
+    const uint32_t atst = (it.pc.mode[0] >> M_ATST_SHIFT) & 7u;
+    // Skip AFAIL second passes (Pass 1 already rasterizes the full solid geometry without discard for car bodies!),
+    // unless Pass 1 was omitted (atst == 0 NEVER).
+    if (it.second && !(is_car_body_prog && atst == 0u))
+        return;
+
     const Material *mat = it.tex && it.tex->mat >= 0 ? &g_mats[static_cast<size_t>(it.tex->mat)] : nullptr;
-    const bool is_ate = (it.pc.mode[0] & M_ATE) != 0 || (mat && mat->cls == C_FOLIAGE);
-    const bool opaque_or_ate = (it.pipeline & (K_GENERIC | 0x3F0000)) == (K_GENERIC | (1u << 16)) &&
-                               (it.pipeline & 0x40) && (it.pipeline & 0x700) && !(it.pc.mode[0] & M_FAILED);
-    const bool shaded = (p.kind == KIND_QUEUE && !mat && !is_ate) ||
-                        (mat && mat->cls != C_GLASS && mat->cls != C_WATER && mat->cls != C_UNLIT &&
-                         !(mat->cls >= C_VFX_FIRE && mat->cls <= C_VFX_SPARK) && !mat->emissive);
-    if (!fullscreen || !opaque_or_ate || !shaded) return;
+    const std::string_view surf = mat ? std::string_view(mat->surface) : std::string_view{};
+    const bool excluded_surf = (surf == "fake_shadow" || surf == "sky" || surf == "backdrop" ||
+                                surf == "water" || surf == "glass" || surf == "emissive_light" || surf == "fx");
+    const bool is_foliage = (mat && mat->cls == C_FOLIAGE);
+    // GAP 1A/1B: Solid car bodies (0x2E0) use texture alpha for PS2 specular/AFAIL masks (NEVER cutout!).
+    // Hay bales & solid props writing depth with alpha-blended edges (bale01/bale02) are also solid!
+    const bool is_hay_or_solid_prop = (surf == "hay" || surf == "straw" || surf == "wood" || surf == "dirt" ||
+                                       surf == "tire" || surf == "rubber" || surf == "concrete" || surf == "metal");
+    const bool is_ate = !is_car_body_prog && !is_hay_or_solid_prop &&
+                        (is_foliage ||
+                         ((it.pc.mode[0] & M_TCC) != 0 && (it.pc.mode[0] & M_ATE) != 0 &&
+                          (it.pc.mode[0] & M_AFAIL_DISCARD) != 0 && atst != 1u && atst != 0u));
+
+    const uint32_t blend_cls = it.pipeline & 15u;
+    const bool is_additive_or_sub = (it.pipeline & K_GENERIC)
+        ? ((((it.pipeline >> 20) & 3u) != 0u) || (((it.pipeline >> 18) & 3u) == 1u)) // op != ADD or dst factor == ONE
+        : (blend_cls == B_ADD || blend_cls == B_REVSUB || blend_cls == B_SCALE || blend_cls == B_DST_ADD || blend_cls == B_SHADOW);
+    // Accept opaque AND non-additive alpha-mixed solid geometry that writes Z and RGB (fixes GAP 1A car panels & GAP 1B hay bales!)
+    const bool zwrite_and_rgb = (it.pipeline & 0x40) && (it.pipeline & 0x700);
+    const bool opaque_or_ate = !is_additive_or_sub && zwrite_and_rgb &&
+                               (!(it.pc.mode[0] & M_FAILED) || (is_car_body_prog && atst == 0u));
+    const bool shaded = !excluded_surf &&
+                        ((p.kind == KIND_QUEUE && !mat) ||
+                         (mat && mat->cls != C_GLASS && mat->cls != C_WATER && mat->cls != C_UNLIT &&
+                          !(mat->cls >= C_VFX_FIRE && mat->cls <= C_VFX_SPARK) && !mat->emissive));
+    if (!valid_view || !opaque_or_ate || !shaded) return;
 
     plume::RenderDescriptorSet *ate_set = nullptr;
     if (is_ate) {
@@ -2621,6 +2760,7 @@ void observe_sun_caster(const Item &it, const Target &target, const gs::hw::Nati
         view.color_ownership = surface.color_ownership;
         view.depth_ownership = surface.depth_ownership;
         view.xy = xy;
+        for (int k = 0; k < 4; ++k) view.sc[k] = it.sc[k];
         view.target = target;
         view.valid = true;
     } else if (!same_view) {
@@ -2628,15 +2768,17 @@ void observe_sun_caster(const Item &it, const Target &target, const gs::hw::Nati
     }
 
     const GpuMesh &mesh = *it.mesh;
-    if (!view.have_sun && p.kind == KIND_QUEUE && mesh.cpu->vertices.front().n[3]) {
-        // Same source and sign convention as r6_observe. In native world space the sun is above
-        // the road at negative Y. Packet light.w scales the VU1 vertex light independently.
+    if (!view.have_sun && p.kind == KIND_QUEUE && !mesh.cpu->vertices.empty() && mesh.cpu->vertices.front().n[3]) {
+        // Packet light.xyz (from 0x4CD2E8 / VU1 vf12) stores the DOWNWARD light-travel vector
+        // in EoD +Y-UP world space (y < 0). Negate it so view.sun points UP TOWARD the sun (+Y > 0),
+        // matching sun_cascades::make_view (which sets light-travel axis z = -toward_sun).
         const sun_cascades::Vec3 dir{p.light[0], p.light[1], p.light[2]};
         const double length2 = sun_cascades::dot(dir, dir);
         if (std::isfinite(length2) && length2 > 1e-8) {
             const double light = 0.2126 * p.colour_a[0] + 0.7152 * p.colour_a[1] + 0.0722 * p.colour_a[2];
-            if (light > 12 && sun_cascades::unit(dir)[1] < -0.05) {
-                view.sun = sun_cascades::unit(dir);
+            const sun_cascades::Vec3 u = sun_cascades::unit(dir);
+            if (light > 12 && u[1] < -0.05) {
+                view.sun = sun_cascades::scale(u, -1.0);
                 view.have_sun = true;
             }
         }
@@ -2654,6 +2796,12 @@ void observe_sun_caster(const Item &it, const Target &target, const gs::hw::Nati
     caster.vertex_bytes = static_cast<uint32_t>(mesh.cpu->vertices.size() * sizeof(Vertex));
     caster.index_count = static_cast<uint32_t>(mesh.cpu->indices.size());
     caster.kind = p.kind;
+    caster.is_prelit = (!mesh.cpu->vertices.empty() && mesh.cpu->vertices[0].n[3] == 0);
+    const bool is_car_body = (p.kind == KIND_QUEUE) &&
+                             (is_car_body_prog ||
+                              (mat && (mat->cls == C_PAINT || mat->cls == C_CHROME || mat->cls == C_RUST_METAL)) ||
+                              (!mat && (it.pc.mode[0] & M_SPEC)));
+    caster.surface_kind = is_car_body ? 2u : 1u;
     view.casters.push_back(caster);
 }
 
@@ -2664,18 +2812,66 @@ struct SunConstants {
 };
 static_assert(sizeof(SunConstants) == 128, "cascade push constant layout");
 
+struct NightTowerGpu {
+    float axis_x[4];
+    float axis_y[4];
+    float axis_z[4];
+    float params[4];
+    float pos_r[4];
+    float col_i[4];
+};
+
+struct DynLightGpu {
+    float pos_r[4];
+    float col_i[4];
+};
+
+struct GiShadowConstants {
+    float world_ray[3][4];
+    float cam_pos_day[4];
+    float sun_dir_int[4];
+    float sun_col_exp[4];
+    float sky_top_amb[4];
+    float sky_hor_fog[4];
+    float ground_meta[4];
+    float extra[4];
+    float sky_vis_box[4];
+    float sky_vis_meta[4];
+    NightTowerGpu towers[4];
+    DynLightGpu dyn_lights[8];
+};
+static_assert(sizeof(GiShadowConstants) == 832, "GI+shadow UBO layout");
+
 plume::RenderDescriptorSetDesc sun_receiver_desc() {
     static const plume::RenderDescriptorRange ranges[] = {
         {plume::RenderDescriptorRangeType::TEXTURE, 0, 1},
         {plume::RenderDescriptorRangeType::TEXTURE, 1, 1},
         {plume::RenderDescriptorRangeType::TEXTURE, 2, 1},
+        {plume::RenderDescriptorRangeType::CONSTANT_BUFFER, 3, 1},
+        {plume::RenderDescriptorRangeType::TEXTURE, 4, 1},
+        {plume::RenderDescriptorRangeType::TEXTURE, 5, 1},
     };
-    return plume::RenderDescriptorSetDesc(ranges, 3);
+    return plume::RenderDescriptorSetDesc(ranges, 6);
+}
+
+plume::RenderDescriptorSetDesc sun_composite_desc() {
+    static const plume::RenderDescriptorRange ranges[] = {
+        {plume::RenderDescriptorRangeType::TEXTURE, 0, 1},
+        {plume::RenderDescriptorRangeType::TEXTURE, 1, 1},
+        {plume::RenderDescriptorRangeType::TEXTURE, 2, 1},
+        {plume::RenderDescriptorRangeType::TEXTURE, 3, 1},
+        {plume::RenderDescriptorRangeType::TEXTURE, 4, 1},
+        {plume::RenderDescriptorRangeType::TEXTURE, 5, 1},
+        {plume::RenderDescriptorRangeType::CONSTANT_BUFFER, 6, 1},
+        {plume::RenderDescriptorRangeType::TEXTURE, 7, 1},
+        {plume::RenderDescriptorRangeType::TEXTURE, 8, 1},
+    };
+    return plume::RenderDescriptorSetDesc(ranges, 9);
 }
 
 bool ensure_sun_maps() {
     SunMaps &maps = g_r.sun_maps;
-    if (maps.attempted) return maps.caster_pipeline && maps.receiver_pipeline;
+    if (maps.attempted) return maps.caster_pipeline && maps.gbuf_pipeline && maps.mask_pipeline && maps.composite_pipeline;
     VkFormatProperties formats{};
     vkGetPhysicalDeviceFormatProperties(g_r.dev->physicalDevice, VK_FORMAT_D32_SFLOAT, &formats);
     maps.attempted = true;
@@ -2687,35 +2883,61 @@ bool ensure_sun_maps() {
     const uint32_t res = compute_sun_cascade_resolution(std::getenv("EOD_SUN_CASCADE_RES"), max_dim);
     maps.resolution = res;
     const RenderPushConstantRange caster_pc(0, 0, 0, sizeof(SunConstants), Stage::VERTEX);
+    const RenderPushConstantRange gbuf_pc(0, 0, 0, sizeof(SunConstants), Stage::VERTEX | Stage::PIXEL);
     const RenderPushConstantRange receiver_pc(0, 0, 0, sizeof(SunConstants), Stage::PIXEL);
     const RenderDescriptorSetDesc desc = sun_receiver_desc();
+    const RenderDescriptorSetDesc comp_desc = sun_composite_desc();
     const RenderDescriptorSetDesc tex_desc = scene::texture_desc();
     maps.caster_layout = g_r.dev->createPipelineLayout(RenderPipelineLayoutDesc(&caster_pc, 1, nullptr, 0, false, true));
     maps.caster_ate_layout = g_r.dev->createPipelineLayout(RenderPipelineLayoutDesc(&caster_pc, 1, &tex_desc, 1, false, true));
+    maps.gbuf_layout = g_r.dev->createPipelineLayout(RenderPipelineLayoutDesc(&gbuf_pc, 1, nullptr, 0, false, true));
+    maps.gbuf_ate_layout = g_r.dev->createPipelineLayout(RenderPipelineLayoutDesc(&gbuf_pc, 1, &tex_desc, 1, false, true));
     maps.receiver_layout = g_r.dev->createPipelineLayout(RenderPipelineLayoutDesc(&receiver_pc, 1, &desc, 1));
+    maps.composite_layout = g_r.dev->createPipelineLayout(RenderPipelineLayoutDesc(&receiver_pc, 1, &comp_desc, 1));
     auto caster = g_r.dev->createShader(k_native_vs_sun_caster, sizeof k_native_vs_sun_caster, "vs_sun_caster", RenderShaderFormat::SPIRV);
     auto caster_ate_vs = g_r.dev->createShader(k_native_vs_sun_caster_ate, sizeof k_native_vs_sun_caster_ate, "vs_sun_caster_ate", RenderShaderFormat::SPIRV);
     auto caster_ate_ps = g_r.dev->createShader(k_native_ps_sun_caster_ate, sizeof k_native_ps_sun_caster_ate, "ps_sun_caster_ate", RenderShaderFormat::SPIRV);
+    auto gbuf_vs = g_r.dev->createShader(k_native_vs_gbuf, sizeof k_native_vs_gbuf, "vs_gbuf", RenderShaderFormat::SPIRV);
+    auto gbuf_ps = g_r.dev->createShader(k_native_ps_gbuf, sizeof k_native_ps_gbuf, "ps_gbuf", RenderShaderFormat::SPIRV);
+    auto gbuf_ate_vs = g_r.dev->createShader(k_native_vs_gbuf_ate, sizeof k_native_vs_gbuf_ate, "vs_gbuf_ate", RenderShaderFormat::SPIRV);
+    auto gbuf_ate_ps = g_r.dev->createShader(k_native_ps_gbuf_ate, sizeof k_native_ps_gbuf_ate, "ps_gbuf_ate", RenderShaderFormat::SPIRV);
     auto quad = g_r.dev->createShader(k_native_vs_sun_receiver, sizeof k_native_vs_sun_receiver, "vs_sun_receiver", RenderShaderFormat::SPIRV);
     auto resolve = g_r.dev->createShader(k_native_ps_sun_receiver, sizeof k_native_ps_sun_receiver, "ps_sun_receiver", RenderShaderFormat::SPIRV);
-    if (!maps.caster_layout || !maps.caster_ate_layout || !maps.receiver_layout ||
-        !caster || !caster_ate_vs || !caster_ate_ps || !quad || !resolve) return false;
+    auto composite = g_r.dev->createShader(k_native_ps_sun_composite, sizeof k_native_ps_sun_composite, "ps_sun_composite", RenderShaderFormat::SPIRV);
+    if (!maps.caster_layout || !maps.caster_ate_layout || !maps.gbuf_layout || !maps.gbuf_ate_layout ||
+        !maps.receiver_layout || !maps.composite_layout ||
+        !caster || !caster_ate_vs || !caster_ate_ps || !gbuf_vs || !gbuf_ps || !gbuf_ate_vs || !gbuf_ate_ps ||
+        !quad || !resolve || !composite) return false;
     for (size_t i = 0; i < 2; ++i) {
         maps.depth[i] = g_r.dev->createTexture(RenderTextureDesc::DepthTarget(res, res, RenderFormat::D32_FLOAT));
         if (!maps.depth[i]) return false;
         maps.framebuffer[i] = g_r.dev->createFramebuffer(RenderFramebufferDesc(nullptr, 0, maps.depth[i].get()));
         if (!maps.framebuffer[i]) return false;
     }
+    const uint32_t sv_res = sun_cascades::kSkyVisResolution;
+    maps.sky_vis_depth = g_r.dev->createTexture(RenderTextureDesc::DepthTarget(sv_res, sv_res, RenderFormat::D32_FLOAT));
+    if (!maps.sky_vis_depth) return false;
+    maps.sky_vis_fb = g_r.dev->createFramebuffer(RenderFramebufferDesc(nullptr, 0, maps.sky_vis_depth.get()));
+    if (!maps.sky_vis_fb) return false;
+    maps.night_ubo = g_r.dev->createBuffer(RenderBufferDesc::UploadBuffer(sizeof(GiShadowConstants), RenderBufferFlag::CONSTANT));
+    if (!maps.night_ubo) return false;
+    if (void *p = maps.night_ubo->map()) {
+        std::memset(p, 0, sizeof(GiShadowConstants));
+        maps.night_ubo->unmap();
+    }
+
     const RenderInputSlot slot(0, sizeof(Vertex));
-    const RenderInputElement ate_elems[] = {
+    const RenderInputElement full_elems[] = {
         RenderInputElement("POSITION", 0, 0, RenderFormat::R32G32B32_FLOAT, 0, 0),
-        RenderInputElement("TEXCOORD", 0, 1, RenderFormat::R32G32_FLOAT, 0, 12)};
+        RenderInputElement("TEXCOORD", 0, 1, RenderFormat::R32G32_FLOAT, 0, 12),
+        RenderInputElement("NORMAL",   0, 2, RenderFormat::R8G8B8A8_SINT, 0, 20),
+        RenderInputElement("COLOR",    0, 3, RenderFormat::R8G8B8A8_UNORM, 0, 24)};
     RenderGraphicsPipelineDesc d;
     d.pipelineLayout = maps.caster_layout.get();
     d.vertexShader = caster.get();
     d.inputSlots = &slot;
     d.inputSlotsCount = 1;
-    d.inputElements = ate_elems;
+    d.inputElements = full_elems;
     d.inputElementsCount = 1;
     d.primitiveTopology = RenderPrimitiveTopology::TRIANGLE_LIST;
     d.cullMode = RenderCullMode::NONE;
@@ -2730,46 +2952,88 @@ bool ensure_sun_maps() {
     d.inputElementsCount = 2;
     maps.caster_ate_pipeline = g_r.dev->createGraphicsPipeline(d);
 
+    // Pass 1B: Lightweight World-Normal G-Buffer (Reversed-Z GREATER_EQUAL matching main scene!)
+    d = RenderGraphicsPipelineDesc{};
+    d.pipelineLayout = maps.gbuf_layout.get();
+    d.vertexShader = gbuf_vs.get();
+    d.pixelShader = gbuf_ps.get();
+    d.inputSlots = &slot;
+    d.inputSlotsCount = 1;
+    d.inputElements = full_elems;
+    d.inputElementsCount = 4;
+    d.primitiveTopology = RenderPrimitiveTopology::TRIANGLE_LIST;
+    d.cullMode = RenderCullMode::NONE;
+    d.renderTargetCount = 1;
+    d.renderTargetFormat[0] = RenderFormat::R16G16B16A16_FLOAT;
+    d.renderTargetBlend[0] = RenderBlendDesc{};
+    d.renderTargetBlend[0].renderTargetWriteMask = 15;
+    d.depthTargetFormat = RenderFormat::D32_FLOAT;
+    d.depthEnabled = d.depthWriteEnabled = true;
+    d.depthFunction = RenderComparisonFunction::GREATER_EQUAL;
+    maps.gbuf_pipeline = g_r.dev->createGraphicsPipeline(d);
+
+    d.pipelineLayout = maps.gbuf_ate_layout.get();
+    d.vertexShader = gbuf_ate_vs.get();
+    d.pixelShader = gbuf_ate_ps.get();
+    maps.gbuf_ate_pipeline = g_r.dev->createGraphicsPipeline(d);
+
+    // Pass 2A: 3-MRT Shadow + Bent-Normal GTAO + SSGI/Contact mask buffer
     d = RenderGraphicsPipelineDesc{};
     d.pipelineLayout = maps.receiver_layout.get();
     d.vertexShader = quad.get();
     d.pixelShader = resolve.get();
     d.primitiveTopology = RenderPrimitiveTopology::TRIANGLE_LIST;
     d.cullMode = RenderCullMode::NONE;
-    d.renderTargetCount = 1;
+    d.renderTargetCount = 3;
     d.renderTargetFormat[0] = RenderFormat::R8G8B8A8_UNORM;
-    d.renderTargetBlend[0] = RenderBlendDesc::AlphaBlend();
-    d.renderTargetBlend[0].renderTargetWriteMask = 7; // Keep retail framebuffer alpha.
-    maps.receiver_pipeline = g_r.dev->createGraphicsPipeline(d);
-
-    d.renderTargetFormat[0] = RenderFormat::R8_UNORM;
+    d.renderTargetFormat[1] = RenderFormat::R16G16B16A16_FLOAT;
+    d.renderTargetFormat[2] = RenderFormat::R8G8B8A8_UNORM;
     d.renderTargetBlend[0] = RenderBlendDesc{};
     d.renderTargetBlend[0].renderTargetWriteMask = 15;
+    d.renderTargetBlend[1] = RenderBlendDesc{};
+    d.renderTargetBlend[1].renderTargetWriteMask = 15;
+    d.renderTargetBlend[2] = RenderBlendDesc{};
+    d.renderTargetBlend[2].renderTargetWriteMask = 15;
     maps.mask_pipeline = g_r.dev->createGraphicsPipeline(d);
 
-    if (maps.caster_pipeline && !static_cast<VulkanGraphicsPipeline *>(maps.caster_pipeline.get())->vk)
-        maps.caster_pipeline.reset();
-    if (maps.caster_ate_pipeline && !static_cast<VulkanGraphicsPipeline *>(maps.caster_ate_pipeline.get())->vk)
-        maps.caster_ate_pipeline.reset();
-    if (maps.receiver_pipeline && !static_cast<VulkanGraphicsPipeline *>(maps.receiver_pipeline.get())->vk)
-        maps.receiver_pipeline.reset();
-    if (maps.mask_pipeline && !static_cast<VulkanGraphicsPipeline *>(maps.mask_pipeline.get())->vk)
-        maps.mask_pipeline.reset();
-    return maps.caster_pipeline && maps.caster_ate_pipeline && maps.receiver_pipeline && maps.mask_pipeline;
+    // Pass 2B: Full-screen Decoupled GI + Bilateral Multi-Bounce AO + Shadow Resolve -> s.color (OPAQUE write)
+    d = RenderGraphicsPipelineDesc{};
+    d.pipelineLayout = maps.composite_layout.get();
+    d.vertexShader = quad.get();
+    d.pixelShader = composite.get();
+    d.primitiveTopology = RenderPrimitiveTopology::TRIANGLE_LIST;
+    d.cullMode = RenderCullMode::NONE;
+    d.renderTargetCount = 1;
+    d.renderTargetFormat[0] = RenderFormat::R8G8B8A8_UNORM;
+    d.renderTargetBlend[0] = RenderBlendDesc{};
+    d.renderTargetBlend[0].renderTargetWriteMask = 7; // Keep retail framebuffer alpha.
+    maps.composite_pipeline = g_r.dev->createGraphicsPipeline(d);
+
+    auto valid_pl = [](std::unique_ptr<RenderPipeline> &p) {
+        if (p && !static_cast<VulkanGraphicsPipeline *>(p.get())->vk) p.reset();
+    };
+    valid_pl(maps.caster_pipeline);
+    valid_pl(maps.caster_ate_pipeline);
+    valid_pl(maps.gbuf_pipeline);
+    valid_pl(maps.gbuf_ate_pipeline);
+    valid_pl(maps.mask_pipeline);
+    valid_pl(maps.composite_pipeline);
+    return maps.caster_pipeline && maps.caster_ate_pipeline && maps.gbuf_pipeline &&
+           maps.gbuf_ate_pipeline && maps.mask_pipeline && maps.composite_pipeline;
 }
 
 bool bind_sun_target(const gs::hw::NativeSurfaces &surface) {
     SunMaps &maps = g_r.sun_maps;
-    if (maps.receiver_set && maps.shadow_mask && maps.mask_fb &&
+    if (maps.receiver_set && maps.composite_set && maps.shadow_mask && maps.ao_mask && maps.gi_mask && maps.mask_fb &&
+        maps.albedo_copy && maps.gbuf_normal && maps.gbuf_depth && maps.gbuf_fb && maps.sky_vis_depth &&
         maps.color_image == surface.color && maps.depth_image == surface.depth &&
         maps.size[0] == surface.width && maps.size[1] == surface.height)
         return true;
 
-    // External images are owned by the GS backend. Keep the prior views, framebuffer and
-    // descriptor alive for in-flight command buffers if the backend grows either surface.
-    if (maps.receiver_set) {
+    if (maps.receiver_set || maps.composite_set) {
         Trash t{g_r.vb};
         t.sets[0] = std::move(maps.receiver_set);
+        t.sets[1] = std::move(maps.composite_set);
         t.fb = std::move(maps.scene_framebuffer);
         t.tex = std::move(maps.scene_color);
         g_r.trash.push_back(std::move(t));
@@ -2777,48 +3041,84 @@ bool bind_sun_target(const gs::hw::NativeSurfaces &surface) {
         old_depth.tex = std::move(maps.scene_depth);
         g_r.trash.push_back(std::move(old_depth));
     }
-    const uint32_t mscale = (surface.width > 2560u) ? 2u : 1u;
-    const uint32_t mw = std::max(1u, surface.width / mscale);
-    const uint32_t mh = std::max(1u, surface.height / mscale);
-    if (!maps.shadow_mask || maps.mask_size[0] != mw || maps.mask_size[1] != mh) {
-        if (maps.shadow_mask) {
-            Trash old_m{g_r.vb};
-            old_m.fb = std::move(maps.mask_fb);
-            old_m.tex = std::move(maps.shadow_mask);
-            g_r.trash.push_back(std::move(old_m));
-        }
-        maps.shadow_mask = g_r.dev->createTexture(plume::RenderTextureDesc::ColorTarget(mw, mh, plume::RenderFormat::R8_UNORM));
-        if (!maps.shadow_mask) return false;
-        const plume::RenderTexture *m_att[] = {maps.shadow_mask.get()};
-        maps.mask_fb = g_r.dev->createFramebuffer(plume::RenderFramebufferDesc(m_att, 1));
+    const uint32_t sw = surface.width, sh = surface.height;
+    const uint32_t mscale = (sw > 2560u) ? 2u : 1u;
+    const uint32_t mw = std::max(1u, sw / mscale);
+    const uint32_t mh = std::max(1u, sh / mscale);
+    if (!maps.shadow_mask || !maps.ao_mask || !maps.gi_mask || maps.mask_size[0] != mw || maps.mask_size[1] != mh) {
+        if (maps.shadow_mask) { Trash q{g_r.vb}; q.fb = std::move(maps.mask_fb); q.tex = std::move(maps.shadow_mask); g_r.trash.push_back(std::move(q)); }
+        if (maps.ao_mask)     { Trash q{g_r.vb}; q.tex = std::move(maps.ao_mask); g_r.trash.push_back(std::move(q)); }
+        if (maps.gi_mask)     { Trash q{g_r.vb}; q.tex = std::move(maps.gi_mask); g_r.trash.push_back(std::move(q)); }
+        maps.shadow_mask = g_r.dev->createTexture(plume::RenderTextureDesc::ColorTarget(mw, mh, plume::RenderFormat::R8G8B8A8_UNORM));
+        maps.ao_mask     = g_r.dev->createTexture(plume::RenderTextureDesc::ColorTarget(mw, mh, plume::RenderFormat::R16G16B16A16_FLOAT));
+        maps.gi_mask     = g_r.dev->createTexture(plume::RenderTextureDesc::ColorTarget(mw, mh, plume::RenderFormat::R8G8B8A8_UNORM));
+        if (!maps.shadow_mask || !maps.ao_mask || !maps.gi_mask) return false;
+        const plume::RenderTexture *m_att[] = {maps.shadow_mask.get(), maps.ao_mask.get(), maps.gi_mask.get()};
+        maps.mask_fb = g_r.dev->createFramebuffer(plume::RenderFramebufferDesc(m_att, 3));
         if (!maps.mask_fb) return false;
         maps.mask_size[0] = mw;
         maps.mask_size[1] = mh;
         maps.mask_scale = mscale;
     }
-    auto color = make_wrapper(surface.color, surface.width, surface.height, false);
-    auto depth = make_wrapper(surface.depth, surface.width, surface.height, true);
+    if (!maps.albedo_copy || !maps.gbuf_normal || !maps.gbuf_depth || maps.size[0] != sw || maps.size[1] != sh) {
+        if (maps.gbuf_normal) { Trash q{g_r.vb}; q.fb = std::move(maps.gbuf_fb); q.tex = std::move(maps.gbuf_normal); g_r.trash.push_back(std::move(q)); }
+        if (maps.gbuf_depth)  { Trash q{g_r.vb}; q.tex = std::move(maps.gbuf_depth); g_r.trash.push_back(std::move(q)); }
+        if (maps.albedo_copy) { Trash q{g_r.vb}; q.tex = std::move(maps.albedo_copy); g_r.trash.push_back(std::move(q)); }
+        maps.albedo_copy = g_r.dev->createTexture(plume::RenderTextureDesc::Texture2D(sw, sh, 1, plume::RenderFormat::R8G8B8A8_UNORM));
+        maps.gbuf_normal = g_r.dev->createTexture(plume::RenderTextureDesc::ColorTarget(sw, sh, plume::RenderFormat::R16G16B16A16_FLOAT));
+        maps.gbuf_depth  = g_r.dev->createTexture(plume::RenderTextureDesc::DepthTarget(sw, sh, plume::RenderFormat::D32_FLOAT));
+        if (!maps.albedo_copy || !maps.gbuf_normal || !maps.gbuf_depth) return false;
+        const plume::RenderTexture *gb_att[] = {maps.gbuf_normal.get()};
+        maps.gbuf_fb = g_r.dev->createFramebuffer(plume::RenderFramebufferDesc(gb_att, 1, maps.gbuf_depth.get()));
+        if (!maps.gbuf_fb) return false;
+    }
+    auto color = make_wrapper(surface.color, sw, sh, false);
+    auto depth = make_wrapper(surface.depth, sw, sh, true);
     const plume::RenderTexture *attachments[] = {color.get()};
     auto framebuffer = g_r.dev->createFramebuffer(plume::RenderFramebufferDesc(attachments, 1));
     auto set = g_r.dev->createDescriptorSet(sun_receiver_desc());
-    if (!framebuffer || !set || !static_cast<plume::VulkanFramebuffer *>(framebuffer.get())->vk ||
-        !static_cast<plume::VulkanDescriptorSet *>(set.get())->vk) return false;
+    auto cset = g_r.dev->createDescriptorSet(sun_composite_desc());
+    if (!framebuffer || !set || !cset || !static_cast<plume::VulkanFramebuffer *>(framebuffer.get())->vk ||
+        !static_cast<plume::VulkanDescriptorSet *>(set.get())->vk ||
+        !static_cast<plume::VulkanDescriptorSet *>(cset.get())->vk) return false;
     const auto sampled = plume::RenderTextureLayout::SHADER_READ;
     set->setTexture(0, depth.get(), sampled);
     set->setTexture(1, maps.depth[0].get(), sampled);
     set->setTexture(2, maps.depth[1].get(), sampled);
+    set->setBuffer(3, maps.night_ubo.get(), sizeof(GiShadowConstants));
+    set->setTexture(4, maps.albedo_copy.get(), sampled);
+    set->setTexture(5, maps.gbuf_normal.get(), sampled);
+
+    cset->setTexture(0, maps.shadow_mask.get(), sampled);
+    cset->setTexture(1, maps.ao_mask.get(), sampled);
+    cset->setTexture(2, depth.get(), sampled);
+    cset->setTexture(3, maps.albedo_copy.get(), sampled);
+    cset->setTexture(4, maps.gbuf_normal.get(), sampled);
+    cset->setTexture(5, maps.gbuf_depth.get(), sampled);
+    cset->setBuffer(6, maps.night_ubo.get(), sizeof(GiShadowConstants));
+    cset->setTexture(7, maps.sky_vis_depth.get(), sampled);
+    cset->setTexture(8, maps.gi_mask.get(), sampled);
+
     maps.scene_color = std::move(color);
     maps.scene_depth = std::move(depth);
     maps.scene_framebuffer = std::move(framebuffer);
     maps.receiver_set = std::move(set);
+    maps.composite_set = std::move(cset);
     maps.color_image = surface.color;
     maps.depth_image = surface.depth;
-    maps.size[0] = surface.width;
-    maps.size[1] = surface.height;
+    maps.size[0] = sw;
+    maps.size[1] = sh;
     ++maps.scene_binds;
-    std::fprintf(stderr, "[sun] receiver attachments bound %ux%u\n", surface.width, surface.height);
+    std::fprintf(stderr, "[sun] decoupled GI+shadow attachments bound %ux%u (mask %ux%u, scale=%u)\n",
+                 sw, sh, mw, mh, mscale);
     return true;
 }
+
+std::atomic<int> g_shadow_debug_mode{0}; // 0=Final, 1=Cascade/AO Mask, 2=Contact+GTAO, 3=Stock PS2 Classic A/B
+std::mutex g_shadow_lab_mtx;
+ShadowLabStats g_shadow_lab_stats{};
+bool g_shadow_sun_ov_enabled = false;
+float g_shadow_sun_ov_dir[3] = {0.35f, -0.82f, -0.45f};
 
 void arm_sun_cascades(const gs::hw::NativeSurfaces &surface, const Packet &shadow) {
     SunView &input = g_r.sun_view;
@@ -2828,16 +3128,76 @@ void arm_sun_cascades(const gs::hw::NativeSurfaces &surface, const Packet &shado
                            input.color_ownership == surface.color_ownership && input.depth_ownership == surface.depth_ownership &&
                            input.target == g_r.main_target && input.xy == g_r.main_xy;
     const uint32_t fog = shadow.fogcol;
-    // 2026 Remaster: enable soft CSM shadows on BOTH day AND night tracks, INCLUDING Career Free Roam/Quarry (fge=1)!
     input.armed = shadow.retail_shadow_view && same_view &&
-                  !input.casters.empty();
-    if (input.armed && !sun_cascades::daylight(fog)) {
-        // On night stadium tracks (Anoka), orient the key shadow caster direction from the overhead
-        // floodlight towers so cars, hay bales & barriers cast real directional stadium shadows!
-        input.sun = sun_cascades::unit({-0.38, -0.84, 0.38});
-        input.have_sun = true;
-    }
+                  !input.casters.empty() && g_shadow_debug_mode.load(std::memory_order_relaxed) != 3;
     if (input.armed) {
+        bool has_ov = false;
+        float ov_dir[3] = {};
+        {
+            std::lock_guard<std::mutex> lk(g_shadow_lab_mtx);
+            has_ov = g_shadow_sun_ov_enabled;
+            std::memcpy(ov_dir, g_shadow_sun_ov_dir, sizeof(ov_dir));
+        }
+        if (has_ov) {
+            input.sun = sun_cascades::unit({ov_dir[0], ov_dir[1], ov_dir[2]});
+            input.have_sun = true;
+        } else if (shadow.editor_environment && environment_override()) {
+            // Respect live World Editor Sun object position/direction (editor_environment flips Y -> flip back to +Y UP)
+            const auto *eo = environment_override();
+            input.sun = sun_cascades::unit({eo->sun_dir[0], std::max(0.10, -double(eo->sun_dir[1])), eo->sun_dir[2]});
+            input.have_sun = true;
+        } else if (!sun_cascades::daylight(fog) || !input.have_sun) {
+            // Night stadium tracks (Anoka / Hastings): derive directional floodlight vector from real EE
+            // FlareSource[24] tower positions (0x3DBB48, count 0x3DBF68) nearest to the camera!
+            bool found_tower = false;
+            const uint32_t kFlareArray = 0x003DBB48u;
+            const uint32_t kFlareCount = 0x003DBF68u;
+            if (g_ram) {
+                uint32_t fcnt = 0;
+                std::memcpy(&fcnt, g_ram + kFlareCount, 4);
+                fcnt = std::min(fcnt, 24u);
+                const double cx = input.camera.position[0];
+                const double cy = input.camera.position[1];
+                const double cz = input.camera.position[2];
+                double best_d2 = 1e18;
+                double bx = 0.0, by = 0.0, bz = 0.0;
+                for (uint32_t fi = 0; fi < fcnt; ++fi) {
+                    float fpos[3] = {};
+                    std::memcpy(fpos, g_ram + kFlareArray + fi * 0x2Cu + 0x04u, 12);
+                    if (!std::isfinite(fpos[0]) || !std::isfinite(fpos[1]) || !std::isfinite(fpos[2])) continue;
+                    const double dx = fpos[0] - cx;
+                    const double dy = fpos[1] - cy;
+                    const double dz = fpos[2] - cz;
+                    const double d2 = dx * dx + dz * dz;
+                    if (dy > 4.0 && d2 < best_d2 && d2 > 1.0) {
+                        best_d2 = d2;
+                        bx = dx; by = dy; bz = dz;
+                        found_tower = true;
+                    }
+                }
+                if (found_tower) {
+                    // Keep steep readable overhead angle while pointing horizontally toward the real stadium tower
+                    const double horiz = std::sqrt(bx * bx + bz * bz);
+                    const double clamped_h = std::min(horiz, by * 1.15);
+                    const double scale_h = (horiz > 1e-4) ? (clamped_h / horiz) : 0.0;
+                    // EoD +Y-UP world space: positive Y points UP toward the overhead floodlight tower
+                    input.sun = sun_cascades::unit({bx * scale_h, std::max(by, 12.0), bz * scale_h});
+                    input.have_sun = true;
+                }
+            }
+            if (!found_tower) {
+                // Fallback to real EE directional light (0x4CD2E8, downward -> negate to point UP toward sun)
+                float sdir[3] = {};
+                if (g_ram) std::memcpy(sdir, g_ram + 0x004CD2E8u, 12);
+                const double sl2 = (double)sdir[0] * sdir[0] + (double)sdir[1] * sdir[1] + (double)sdir[2] * sdir[2];
+                if (std::isfinite(sl2) && sl2 > 1e-6 && sdir[1] < -0.15f) {
+                    input.sun = sun_cascades::unit({-sdir[0], -sdir[1], -sdir[2]});
+                } else {
+                    input.sun = sun_cascades::unit({0.38, 0.84, -0.38});
+                }
+                input.have_sun = true;
+            }
+        }
         ++g_r.sun_maps.armed;
         input.shadow = shadow;
     } else {
@@ -2849,16 +3209,35 @@ void arm_sun_cascades(const gs::hw::NativeSurfaces &surface, const Packet &shado
     }
 }
 
+inline bool decoupled_gi_active() {
+    return !g_config.remaster_engine && !g_config.plume_modern &&
+           g_shadow_debug_mode.load(std::memory_order_relaxed) != 3 &&
+           eod::engine::active_track() != nullptr && !g_r.interior_view.model;
+}
+
 uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeSurfaces &surface,
                            const SunView &input, plume::RenderTexture *color, uint32_t boundary) {
     using namespace sun_cascades;
     using namespace plume;
+    const uint64_t t_start_us = platform_time_us();
+    const int dbg_mode = g_shadow_debug_mode.load(std::memory_order_relaxed);
+    if (dbg_mode == 3) return 0; // Stock PS2 Classic A/B bypass
     if (!ensure_sun_maps() || !bind_sun_target(surface)) return 0;
     const uint32_t res = g_r.sun_maps.resolution;
     const Packet &camera = input.camera;
     const Vec3 origin{camera.position[0], camera.position[1], camera.position[2]};
     const Vec3 forward{camera.rotation[6], camera.rotation[7], camera.rotation[8]};
-    const View view = make_view(origin, forward, input.sun, res);
+    const View fresh_view = make_view(origin, forward, input.sun, res);
+    bool cut_invalidated = false;
+    const bool update_far = should_update_far_cascade(
+        g_r.sun_maps.resolved, origin, forward, input.sun, g_r.sun_maps.cascade_history, cut_invalidated, input.sc);
+    View view = fresh_view;
+    if (update_far || !g_r.sun_maps.cascade_history.valid) {
+        g_r.sun_maps.cached_far_view = fresh_view;
+        g_r.sun_maps.cascade_history.valid = true;
+    } else {
+        view.box[1] = g_r.sun_maps.cached_far_view.box[1];
+    }
     Packet world = camera;
     std::fill_n(world.model, 12, 0.0f);
     world.model[0] = world.model[5] = world.model[10] = 1;
@@ -2876,7 +3255,9 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
         clip[3][i] = screen[3][i];
     }
     const Reprojection ray = make_reprojection(clip, view.axis);
-    if (!ray.valid) return 0;
+    const std::array<Vec3, 3> world_axes = {{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
+    const Reprojection world_ray = make_reprojection(clip, world_axes);
+    if (!ray.valid || !world_ray.valid) return 0;
 
     enum class Casters { All, World, Queue, None };
     static const Casters caster_filter = [] {
@@ -2887,7 +3268,7 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
         if (std::strcmp(v, "none") == 0) return Casters::None;
         return Casters::All;
     }();
-    static const bool mask = [] {
+    static const bool env_mask = [] {
         const char *v = std::getenv("EOD_NATIVE_SUN_MASK");
         return v && v[0] == '1';
     }();
@@ -2897,31 +3278,194 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
     uint32_t counts[2][2]{};
     constexpr auto graphics = RenderBarrierStage::GRAPHICS;
     constexpr auto sampled = RenderTextureLayout::SHADER_READ;
-    for (size_t i = 0; i < 2; ++i) {
-        const RenderTextureBarrier write(maps.depth[i].get(), RenderTextureLayout::DEPTH_WRITE);
-        list.barriers(graphics, &write, 1);
-        list.setFramebuffer(maps.framebuffer[i].get());
-        list.setViewports(RenderViewport(0, 0, res, res));
-        list.setScissors(RenderRect(0, 0, res, res));
-        list.clearDepth(true, 1.0f);
+    const eod::core::TrackWorld *cooked_world = eod::engine::active_track();
+    const auto &ct = g_r.cooked_track;
+    const bool have_cooked = cooked_world && ct.vb && ct.ib && ct.generation == eod::engine::active_generation() &&
+                             !g_r.interior_view.model;
+
+    const bool is_day = sun_cascades::daylight(input.shadow.fogcol);
+    bool has_sun_ov = false;
+    {
+        std::lock_guard<std::mutex> lk(g_shadow_lab_mtx);
+        has_sun_ov = g_shadow_sun_ov_enabled;
+    }
+    const bool has_editor_sun = input.shadow.editor_environment && environment_override();
+
+    // Select up to 4 angularly-separated real FlareSource[24] stadium floodlight towers on night tracks!
+    std::vector<NightTower> night_towers;
+    const uint32_t tile_res = std::max(256u, res / 2u);
+    if (!is_day && !has_sun_ov && !has_editor_sun && g_ram) {
+        uint32_t fcnt = 0;
+        std::memcpy(&fcnt, g_ram + 0x003DBF68u, 4);
+        fcnt = std::min(fcnt, 24u);
+        std::vector<Vec3> raw_towers;
+        raw_towers.reserve(fcnt);
+        for (uint32_t fi = 0; fi < fcnt; ++fi) {
+            float fpos[3] = {};
+            std::memcpy(fpos, g_ram + 0x003DBB48u + fi * 0x2Cu + 0x04u, 12);
+            raw_towers.push_back({fpos[0], fpos[1], fpos[2]});
+        }
+        night_towers = select_night_towers(origin, forward, raw_towers, tile_res);
+    }
+    const bool use_night_atlas = (night_towers.size() >= 2);
+
+    // Helper: rasterize all opaque & alpha-tested cooked track + dynamic casters into active shadow viewport
+    auto rasterize_shadow_view = [&](const View &sview, const Box &sbox, uint32_t &world_cnt, uint32_t &queue_cnt) {
         list.setGraphicsPipelineLayout(maps.caster_layout.get());
         list.setPipeline(maps.caster_pipeline.get());
+        const double half_arr[3] = {sbox.radius, sbox.radius, sbox.half_depth};
+        if (have_cooked && caster_filter != Casters::None && caster_filter != Casters::Queue) {
+            const RenderVertexBufferView vbv(ct.vb->at(0), ct.vb_bytes);
+            const RenderInputSlot slot(0, sizeof(Vertex));
+            list.setVertexBuffers(0, &vbv, 1, &slot);
+            const RenderIndexBufferView ibv(ct.ib->at(0), ct.ib_bytes, RenderFormat::R32_UINT);
+            list.setIndexBuffer(&ibv);
+            const size_t n_obj = cooked_world->object_count();
+            const uint32_t ev_mask = ct.last_event_mask;
+            // 1A. Opaque cooked track world
+            for (size_t oi = 0; oi < n_obj; ++oi) {
+                if (!cooked_world->object_alive(oi)) continue;
+                if (oi < cooked_world->cold.size()) {
+                    const auto &cold = cooked_world->cold[oi];
+                    if (cold.flags & eod::assets::OBJ_EVENT_MEMBER) continue;
+                    if (cold.lod_level > 0) continue;
+                }
+                const uint32_t mid = cooked_world->model_ids[oi];
+                if (mid >= cooked_world->models.size()) continue;
+                const auto &mdl = cooked_world->models[mid];
+                if (mdl.subtype != 0 && mdl.subtype != 20) continue;
+                if (mdl.subtype == 20) {
+                    if (oi >= cooked_world->cold.size()) continue;
+                    const int32_t cm = cooked_world->cold[oi].cond_mode;
+                    if (cm <= 0 || (ev_mask & (1u << (uint32_t(cm - 1) & 31u))) == 0) continue;
+                }
+                const uint32_t p_begin = mdl.first_part, p_end = mdl.first_blend_part;
+                if (p_begin >= p_end) continue;
+
+                const auto &bb = cooked_world->world_aabbs[oi];
+                const Vec3 wc{0.5 * (bb.min[0] + bb.max[0]), 0.5 * (bb.min[1] + bb.max[1]), 0.5 * (bb.min[2] + bb.max[2])};
+                const Vec3 we{0.5 * (bb.max[0] - bb.min[0]), 0.5 * (bb.max[1] - bb.min[1]), 0.5 * (bb.max[2] - bb.min[2])};
+                bool inside = true;
+                for (size_t ax = 0; ax < 3; ++ax) {
+                    const Vec3 a = sview.axis[ax];
+                    const double proj_c = dot(a, wc) - sbox.center[ax];
+                    const double proj_e = std::abs(a[0]) * we[0] + std::abs(a[1]) * we[1] + std::abs(a[2]) * we[2];
+                    if (std::abs(proj_c) > half_arr[ax] + proj_e) { inside = false; break; }
+                }
+                if (!inside) continue;
+
+                const float *M = cooked_world->world_matrices[oi].m;
+                const float model[12] = {M[0], M[4], M[8], M[12], M[1], M[5], M[9], M[13], M[2], M[6], M[10], M[14]};
+                bool pushed_pc = false;
+                for (uint32_t pi = p_begin; pi < p_end && pi < cooked_world->mesh_parts.size(); ++pi) {
+                    const auto &part = cooked_world->mesh_parts[pi];
+                    if (!part.index_count) continue;
+                    if (part.material < cooked_world->materials.size()) {
+                        const auto &mat = cooked_world->materials[part.material];
+                        if (mat.alpha != eod::assets::AlphaKind::Opaque) continue;
+                        if (mat.texture < ct.tex_non_caster.size() && ct.tex_non_caster[mat.texture]) continue;
+                    }
+                    if (!pushed_pc) {
+                        for (size_t ax = 0; ax < 3; ++ax) {
+                            const Vec3 a = sview.axis[ax];
+                            const double inv_ext = 1.0 / (half_arr[ax] * (ax == 2 ? 2.0 : 1.0));
+                            pc.ray[ax][0] = static_cast<float>((a[0] * model[0] + a[1] * model[4] + a[2] * model[8])  * inv_ext);
+                            pc.ray[ax][1] = static_cast<float>((a[0] * model[1] + a[1] * model[5] + a[2] * model[9])  * inv_ext);
+                            pc.ray[ax][2] = static_cast<float>((a[0] * model[2] + a[1] * model[6] + a[2] * model[10]) * inv_ext);
+                            const double t = a[0] * model[3] + a[1] * model[7] + a[2] * model[11] - sbox.center[ax];
+                            pc.ray[ax][3] = static_cast<float>(t * inv_ext + (ax == 2 ? 0.5 : 0.0));
+                        }
+                        list.setGraphicsPushConstants(0, &pc, 0, sizeof pc);
+                        pushed_pc = true;
+                    }
+                    list.drawIndexedInstanced(part.index_count, 1, part.first_index, int32_t(part.base_vertex), 0);
+                    ++world_cnt;
+                }
+            }
+            // 1B. Alpha-cutout trees & catch-fences in ALL cascades & night tiles!
+            if (maps.caster_ate_pipeline) {
+                list.setGraphicsPipelineLayout(maps.caster_ate_layout.get());
+                list.setPipeline(maps.caster_ate_pipeline.get());
+                plume::RenderDescriptorSet *bound_ate = nullptr;
+                for (size_t oi = 0; oi < n_obj; ++oi) {
+                    if (!cooked_world->object_alive(oi)) continue;
+                    if (oi < cooked_world->cold.size()) {
+                        const auto &cold = cooked_world->cold[oi];
+                        if (cold.flags & eod::assets::OBJ_EVENT_MEMBER) continue;
+                        if (cold.lod_level > 0) continue;
+                    }
+                    const uint32_t mid = cooked_world->model_ids[oi];
+                    if (mid >= cooked_world->models.size()) continue;
+                    const auto &mdl = cooked_world->models[mid];
+                    if (mdl.subtype != 0 && mdl.subtype != 20) continue;
+                    if (mdl.subtype == 20) {
+                        if (oi >= cooked_world->cold.size()) continue;
+                        const int32_t cm = cooked_world->cold[oi].cond_mode;
+                        if (cm <= 0 || (ev_mask & (1u << (uint32_t(cm - 1) & 31u))) == 0) continue;
+                    }
+                    const uint32_t p_begin = mdl.first_part, p_end = mdl.first_blend_part;
+                    if (p_begin >= p_end) continue;
+                    const auto &bb = cooked_world->world_aabbs[oi];
+                    const Vec3 wc{0.5 * (bb.min[0] + bb.max[0]), 0.5 * (bb.min[1] + bb.max[1]), 0.5 * (bb.min[2] + bb.max[2])};
+                    const Vec3 we{0.5 * (bb.max[0] - bb.min[0]), 0.5 * (bb.max[1] - bb.min[1]), 0.5 * (bb.max[2] - bb.min[2])};
+                    bool inside = true;
+                    for (size_t ax = 0; ax < 3; ++ax) {
+                        const Vec3 a = sview.axis[ax];
+                        const double proj_c = dot(a, wc) - sbox.center[ax];
+                        const double proj_e = std::abs(a[0]) * we[0] + std::abs(a[1]) * we[1] + std::abs(a[2]) * we[2];
+                        if (std::abs(proj_c) > half_arr[ax] + proj_e) { inside = false; break; }
+                    }
+                    if (!inside) continue;
+
+                    const float *M = cooked_world->world_matrices[oi].m;
+                    const float model[12] = {M[0], M[4], M[8], M[12], M[1], M[5], M[9], M[13], M[2], M[6], M[10], M[14]};
+                    bool pushed_pc = false;
+                    for (uint32_t pi = p_begin; pi < p_end && pi < cooked_world->mesh_parts.size(); ++pi) {
+                        const auto &part = cooked_world->mesh_parts[pi];
+                        if (!part.index_count || part.material >= cooked_world->materials.size()) continue;
+                        const auto &mat = cooked_world->materials[part.material];
+                        if (mat.alpha != eod::assets::AlphaKind::Cutout) continue;
+                        if (mat.texture >= ct.textures.size() || !ct.textures[mat.texture]) continue;
+                        if (mat.texture < ct.tex_non_caster.size() && ct.tex_non_caster[mat.texture]) continue;
+                        plume::RenderDescriptorSet *ds = texture_set(ct.textures[mat.texture].get(), 8);
+                        if (!ds || !static_cast<plume::VulkanDescriptorSet *>(ds)->vk) continue;
+                        if (bound_ate != ds) { list.setGraphicsDescriptorSet(ds, 0); bound_ate = ds; }
+                        if (!pushed_pc) {
+                            for (size_t ax = 0; ax < 3; ++ax) {
+                                const Vec3 a = sview.axis[ax];
+                                const double inv_ext = 1.0 / (half_arr[ax] * (ax == 2 ? 2.0 : 1.0));
+                                pc.ray[ax][0] = static_cast<float>((a[0] * model[0] + a[1] * model[4] + a[2] * model[8])  * inv_ext);
+                                pc.ray[ax][1] = static_cast<float>((a[0] * model[1] + a[1] * model[5] + a[2] * model[9])  * inv_ext);
+                                pc.ray[ax][2] = static_cast<float>((a[0] * model[2] + a[1] * model[6] + a[2] * model[10]) * inv_ext);
+                                const double t = a[0] * model[3] + a[1] * model[7] + a[2] * model[11] - sbox.center[ax];
+                                pc.ray[ax][3] = static_cast<float>(t * inv_ext + (ax == 2 ? 0.5 : 0.0));
+                            }
+                            list.setGraphicsPushConstants(0, &pc, 0, sizeof pc);
+                            pushed_pc = true;
+                        }
+                        list.drawIndexedInstanced(part.index_count, 1, part.first_index, int32_t(part.base_vertex), 0);
+                        ++world_cnt;
+                    }
+                }
+                list.setGraphicsPipelineLayout(maps.caster_layout.get());
+                list.setPipeline(maps.caster_pipeline.get());
+            }
+        }
+        // 1C. Dynamic vehicles, buses, deformed cars, tires, hay bales, props
         bool any_ate = false;
         for (const SunCaster &caster : input.casters) {
             if (caster.ate_set) { any_ate = true; continue; }
             if (caster_filter == Casters::None || (caster_filter == Casters::World && caster.kind != KIND_WORLD) ||
                 (caster_filter == Casters::Queue && caster.kind != KIND_QUEUE))
                 continue;
-            if (!caster_rows(view, view.box[i], caster.model, caster.bounds, pc.ray)) continue;
+            if (!caster_rows(sview, sbox, caster.model, caster.bounds, pc.ray)) continue;
             list.setGraphicsPushConstants(0, &pc, 0, sizeof pc);
             bind_indexed_mesh(list, *caster.buffer, caster.vertex_bytes, caster.index_offset,
                               caster.index_count * sizeof(uint32_t), caster.vertex_offset);
             list.drawIndexedInstanced(caster.index_count, 1, 0, 0, 0);
-            ++counts[i][caster.kind == KIND_QUEUE];
+            if (caster.kind == KIND_QUEUE) ++queue_cnt; else ++world_cnt;
         }
-        // Only cast alpha-tested foliage/fence shadows in the near cascade (i == 0, within 28m of camera)
-        // so cars driving under trees get crisp dappled leaf shadows while Career Free Roam stays locked 60 FPS!
-        if (i == 0 && any_ate && maps.caster_ate_pipeline) {
+        if (any_ate && maps.caster_ate_pipeline) {
             list.setGraphicsPipelineLayout(maps.caster_ate_layout.get());
             list.setPipeline(maps.caster_ate_pipeline.get());
             plume::RenderDescriptorSet *bound_ate = nullptr;
@@ -2930,21 +3474,520 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
                 if (caster_filter == Casters::None || (caster_filter == Casters::World && caster.kind != KIND_WORLD) ||
                     (caster_filter == Casters::Queue && caster.kind != KIND_QUEUE))
                     continue;
-                if (!caster_rows(view, view.box[i], caster.model, caster.bounds, pc.ray)) continue;
-                if (bound_ate != caster.ate_set) {
-                    list.setGraphicsDescriptorSet(caster.ate_set, 0);
-                    bound_ate = caster.ate_set;
-                }
+                if (!caster_rows(sview, sbox, caster.model, caster.bounds, pc.ray)) continue;
+                if (bound_ate != caster.ate_set) { list.setGraphicsDescriptorSet(caster.ate_set, 0); bound_ate = caster.ate_set; }
                 list.setGraphicsPushConstants(0, &pc, 0, sizeof pc);
                 bind_indexed_mesh(list, *caster.buffer, caster.vertex_bytes, caster.index_offset,
                                   caster.index_count * sizeof(uint32_t), caster.vertex_offset);
                 list.drawIndexedInstanced(caster.index_count, 1, 0, 0, 0);
-                ++counts[i][caster.kind == KIND_QUEUE];
+                if (caster.kind == KIND_QUEUE) ++queue_cnt; else ++world_cnt;
+            }
+        }
+    };
+
+    // ---- PASS 1: RASTERIZE SHADOW MAPS (DAY 2-CASCADE CSM OR NIGHT 4-TOWER CROSSING ATLAS) ----
+    if (use_night_atlas) {
+        const RenderTextureBarrier write(maps.depth[0].get(), RenderTextureLayout::DEPTH_WRITE);
+        list.barriers(graphics, &write, 1);
+        list.setFramebuffer(maps.framebuffer[0].get());
+        list.setViewports(RenderViewport(0, 0, res, res));
+        list.setScissors(RenderRect(0, 0, res, res));
+        list.clearDepth(true, 1.0f);
+        for (size_t ti = 0; ti < night_towers.size(); ++ti) {
+            const uint32_t tx = (static_cast<uint32_t>(ti) & 1u) * tile_res;
+            const uint32_t ty = ((static_cast<uint32_t>(ti) >> 1u) & 1u) * tile_res;
+            list.setViewports(RenderViewport(float(tx), float(ty), float(tile_res), float(tile_res)));
+            list.setScissors(RenderRect(int32_t(tx), int32_t(ty), int32_t(tx + tile_res), int32_t(ty + tile_res)));
+            rasterize_shadow_view(night_towers[ti].view, night_towers[ti].view.box[0], counts[0][0], counts[0][1]);
+        }
+        list.setFramebuffer(nullptr);
+    } else {
+        for (size_t i = 0; i < 2; ++i) {
+            if (i == 1 && !update_far) continue;
+            const RenderTextureBarrier write(maps.depth[i].get(), RenderTextureLayout::DEPTH_WRITE);
+            list.barriers(graphics, &write, 1);
+            list.setFramebuffer(maps.framebuffer[i].get());
+            list.setViewports(RenderViewport(0, 0, res, res));
+            list.setScissors(RenderRect(0, 0, res, res));
+            list.clearDepth(true, 1.0f);
+            rasterize_shadow_view(view, view.box[i], counts[i][0], counts[i][1]);
+            list.setFramebuffer(nullptr);
+        }
+    }
+
+    // ---- PASS 1A: TOP-DOWN ORTHOGRAPHIC SKY-VISIBILITY ROOF OCCLUSION (GAP 2, 512x512 D32_FLOAT) ----
+    bool sky_vis_invalidated = false;
+    const uint32_t ev_mask = ct.last_event_mask;
+    const bool update_sky_vis = have_cooked && maps.sky_vis_depth && maps.sky_vis_fb &&
+        should_update_sky_vis(maps.resolved, origin, ct.generation, ev_mask, maps.sky_vis_history, sky_vis_invalidated);
+    if (update_sky_vis) {
+        maps.cached_sky_vis = make_sky_vis_box(origin, kSkyVisResolution, kSkyVisRadius);
+        const RenderTextureBarrier sv_write(maps.sky_vis_depth.get(), RenderTextureLayout::DEPTH_WRITE);
+        list.barriers(graphics, &sv_write, 1);
+        list.setFramebuffer(maps.sky_vis_fb.get());
+        list.setViewports(RenderViewport(0, 0, float(kSkyVisResolution), float(kSkyVisResolution)));
+        list.setScissors(RenderRect(0, 0, int32_t(kSkyVisResolution), int32_t(kSkyVisResolution)));
+        list.clearDepth(true, 1.0f);
+        list.setGraphicsPipelineLayout(maps.caster_layout.get());
+        list.setPipeline(maps.caster_pipeline.get());
+        const RenderVertexBufferView vbv(ct.vb->at(0), ct.vb_bytes);
+        const RenderInputSlot slot(0, sizeof(Vertex));
+        list.setVertexBuffers(0, &vbv, 1, &slot);
+        const RenderIndexBufferView ibv(ct.ib->at(0), ct.ib_bytes, RenderFormat::R32_UINT);
+        list.setIndexBuffer(&ibv);
+        const size_t n_obj = cooked_world->object_count();
+        for (size_t oi = 0; oi < n_obj; ++oi) {
+            if (!cooked_world->object_alive(oi)) continue;
+            if (oi < cooked_world->cold.size()) {
+                const auto &cold = cooked_world->cold[oi];
+                if (cold.flags & eod::assets::OBJ_EVENT_MEMBER) continue;
+                if (cold.lod_level > 0) continue;
+            }
+            const uint32_t mid = cooked_world->model_ids[oi];
+            if (mid >= cooked_world->models.size()) continue;
+            const auto &mdl = cooked_world->models[mid];
+            if (mdl.subtype != 0 && mdl.subtype != 20) continue;
+            if (mdl.subtype == 20) {
+                if (oi >= cooked_world->cold.size()) continue;
+                const int32_t cm = cooked_world->cold[oi].cond_mode;
+                if (cm <= 0 || (ev_mask & (1u << (uint32_t(cm - 1) & 31u))) == 0) continue;
+            }
+            const uint32_t p_begin = mdl.first_part, p_end = mdl.first_blend_part;
+            if (p_begin >= p_end) continue;
+            const auto &bb = cooked_world->world_aabbs[oi];
+            const float *M = cooked_world->world_matrices[oi].m;
+            const float model[12] = {M[0], M[4], M[8], M[12], M[1], M[5], M[9], M[13], M[2], M[6], M[10], M[14]};
+            if (!sky_vis_caster_rows(maps.cached_sky_vis, model,
+                                     {bb.min[0], bb.min[1], bb.min[2]},
+                                     {bb.max[0], bb.max[1], bb.max[2]}, pc.ray))
+                continue;
+            bool pushed_pc = false;
+            for (uint32_t pi = p_begin; pi < p_end && pi < cooked_world->mesh_parts.size(); ++pi) {
+                const auto &part = cooked_world->mesh_parts[pi];
+                if (!part.index_count) continue;
+                if (part.material < cooked_world->materials.size()) {
+                    const auto &mat = cooked_world->materials[part.material];
+                    if (mat.alpha != eod::assets::AlphaKind::Opaque) continue;
+                    if (mat.texture < ct.tex_non_caster.size() && ct.tex_non_caster[mat.texture]) continue;
+                }
+                if (!pushed_pc) {
+                    list.setGraphicsPushConstants(0, &pc, 0, sizeof pc);
+                    pushed_pc = true;
+                }
+                list.drawIndexedInstanced(part.index_count, 1, part.first_index, int32_t(part.base_vertex), 0);
             }
         }
         list.setFramebuffer(nullptr);
     }
 
+    // ---- PASS 1B: FULL-COVERAGE WORLD-SPACE NORMAL G-BUFFER (Exact Viewport Scissor for 1P/2P/4P) ----
+    const int32_t sc_x0 = std::clamp(input.sc[0] * surface.scale, 0, int32_t(surface.width));
+    const int32_t sc_y0 = std::clamp(input.sc[1] * surface.scale, 0, int32_t(surface.height));
+    const int32_t sc_x1 = std::clamp((input.sc[2] + 1) * surface.scale, sc_x0 + 1, int32_t(surface.width));
+    const int32_t sc_y1 = std::clamp((input.sc[3] + 1) * surface.scale, sc_y0 + 1, int32_t(surface.height));
+    {
+        const RenderTextureBarrier gb_in[] = {
+            {maps.gbuf_normal.get(), RenderTextureLayout::COLOR_WRITE},
+            {maps.gbuf_depth.get(),  RenderTextureLayout::DEPTH_WRITE},
+        };
+        list.barriers(graphics, gb_in, 2);
+        list.setFramebuffer(maps.gbuf_fb.get());
+        list.setViewports(RenderViewport(0, 0, float(surface.width), float(surface.height)));
+        list.setScissors(RenderRect(sc_x0, sc_y0, sc_x1, sc_y1));
+        list.clearColor(0, RenderColor(0.0f, 0.0f, 0.0f, 0.0f));
+        list.clearDepth(true, 0.0f);
+
+        const double ws = camera.w_scale > 0 ? double(camera.w_scale) : 1.0;
+        double vp[4][4];
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c) vp[r][c] = clip[r][c] * ws;
+
+        auto fill_gbuf_pc = [&](const float M[12], float surf_kind, float is_prelit) {
+            for (int c = 0; c < 4; ++c) {
+                const double c0 = M[c], c1 = M[4 + c], c2 = M[8 + c], c3 = (c == 3) ? 1.0 : 0.0;
+                pc.ray[0][c] = float(vp[0][0] * c0 + vp[0][1] * c1 + vp[0][2] * c2 + vp[0][3] * c3);
+                pc.ray[1][c] = float(vp[1][0] * c0 + vp[1][1] * c1 + vp[1][2] * c2 + vp[1][3] * c3);
+                pc.ray[2][c] = float(vp[2][0] * c0 + vp[2][1] * c1 + vp[2][2] * c2 + vp[2][3] * c3);
+                pc.box[0][c] = float(vp[3][0] * c0 + vp[3][1] * c1 + vp[3][2] * c2 + vp[3][3] * c3);
+            }
+            std::memcpy(pc.box[1],      M + 0, 16);
+            std::memcpy(pc.depth_fade,  M + 4, 16);
+            std::memcpy(pc.surface,     M + 8, 16);
+            pc.transition[0] = surf_kind;
+            pc.transition[1] = is_prelit;
+            pc.transition[2] = 0.0f;
+            pc.transition[3] = 0.0f;
+        };
+
+        list.setGraphicsPipelineLayout(maps.gbuf_layout.get());
+        list.setPipeline(maps.gbuf_pipeline.get());
+        if (have_cooked) {
+            const float vp_cx_f[4] = {float(vp[0][0]), float(vp[0][1]), float(vp[0][2]), float(vp[0][3])};
+            const float vp_cy_f[4] = {float(vp[1][0]), float(vp[1][1]), float(vp[1][2]), float(vp[1][3])};
+            const float vp_cz_f[4] = {float(vp[2][0]), float(vp[2][1]), float(vp[2][2]), float(vp[2][3])};
+            const float vp_cw_f[4] = {float(vp[3][0]), float(vp[3][1]), float(vp[3][2]), float(vp[3][3])};
+            const auto frust = world_visibility::frustum6_from_clip_rows(vp_cx_f, vp_cy_f, vp_cz_f, vp_cw_f);
+
+            const RenderVertexBufferView vbv(ct.vb->at(0), ct.vb_bytes);
+            const RenderInputSlot slot(0, sizeof(Vertex));
+            list.setVertexBuffers(0, &vbv, 1, &slot);
+            const RenderIndexBufferView ibv(ct.ib->at(0), ct.ib_bytes, RenderFormat::R32_UINT);
+            list.setIndexBuffer(&ibv);
+            const size_t n_obj = cooked_world->object_count();
+            // Opaque track world
+            for (size_t oi = 0; oi < n_obj; ++oi) {
+                if (!cooked_world->object_alive(oi)) continue;
+                if (oi < cooked_world->cold.size()) {
+                    const auto &cold = cooked_world->cold[oi];
+                    if (cold.flags & eod::assets::OBJ_EVENT_MEMBER) continue;
+                    if (cold.lod_level > 0) continue;
+                }
+                const uint32_t mid = cooked_world->model_ids[oi];
+                if (mid >= cooked_world->models.size()) continue;
+                const auto &mdl = cooked_world->models[mid];
+                if (mdl.subtype != 0 && mdl.subtype != 20) continue;
+                if (mdl.subtype == 20) {
+                    if (oi >= cooked_world->cold.size()) continue;
+                    const int32_t cm = cooked_world->cold[oi].cond_mode;
+                    if (cm <= 0 || (ev_mask & (1u << (uint32_t(cm - 1) & 31u))) == 0) continue;
+                }
+                if (frust.valid && world_visibility::aabb_outside_frustum_simd(frust, cooked_world->world_aabbs[oi].min, cooked_world->world_aabbs[oi].max))
+                    continue;
+                const uint32_t p_begin = mdl.first_part, p_end = mdl.first_blend_part;
+                if (p_begin >= p_end) continue;
+                const float *M = cooked_world->world_matrices[oi].m;
+                const float model[12] = {M[0], M[4], M[8], M[12], M[1], M[5], M[9], M[13], M[2], M[6], M[10], M[14]};
+                bool pushed = false;
+                for (uint32_t pi = p_begin; pi < p_end && pi < cooked_world->mesh_parts.size(); ++pi) {
+                    const auto &part = cooked_world->mesh_parts[pi];
+                    if (!part.index_count) continue;
+                    if (part.material < cooked_world->materials.size()) {
+                        const auto &mat = cooked_world->materials[part.material];
+                        if (mat.alpha != eod::assets::AlphaKind::Opaque) continue;
+                        if (mat.texture < ct.tex_non_caster.size() && ct.tex_non_caster[mat.texture]) continue;
+                    }
+                    if (!pushed) {
+                        fill_gbuf_pc(model, 0.0f, 1.0f);
+                        list.setGraphicsPushConstants(0, &pc, 0, sizeof pc);
+                        pushed = true;
+                    }
+                    list.drawIndexedInstanced(part.index_count, 1, part.first_index, int32_t(part.base_vertex), 0);
+                }
+            }
+            // Cutout track foliage/fences
+            if (maps.gbuf_ate_pipeline) {
+                list.setGraphicsPipelineLayout(maps.gbuf_ate_layout.get());
+                list.setPipeline(maps.gbuf_ate_pipeline.get());
+                plume::RenderDescriptorSet *bound_ate = nullptr;
+                for (size_t oi = 0; oi < n_obj; ++oi) {
+                    if (!cooked_world->object_alive(oi)) continue;
+                    if (oi < cooked_world->cold.size()) {
+                        const auto &cold = cooked_world->cold[oi];
+                        if (cold.flags & eod::assets::OBJ_EVENT_MEMBER) continue;
+                        if (cold.lod_level > 0) continue;
+                    }
+                    const uint32_t mid = cooked_world->model_ids[oi];
+                    if (mid >= cooked_world->models.size()) continue;
+                    const auto &mdl = cooked_world->models[mid];
+                    if (mdl.subtype != 0 && mdl.subtype != 20) continue;
+                    if (mdl.subtype == 20) {
+                        if (oi >= cooked_world->cold.size()) continue;
+                        const int32_t cm = cooked_world->cold[oi].cond_mode;
+                        if (cm <= 0 || (ev_mask & (1u << (uint32_t(cm - 1) & 31u))) == 0) continue;
+                    }
+                    if (frust.valid && world_visibility::aabb_outside_frustum_simd(frust, cooked_world->world_aabbs[oi].min, cooked_world->world_aabbs[oi].max))
+                        continue;
+                    const uint32_t p_begin = mdl.first_part, p_end = mdl.first_blend_part;
+                    if (p_begin >= p_end) continue;
+                    const float *M = cooked_world->world_matrices[oi].m;
+                    const float model[12] = {M[0], M[4], M[8], M[12], M[1], M[5], M[9], M[13], M[2], M[6], M[10], M[14]};
+                    bool pushed = false;
+                    for (uint32_t pi = p_begin; pi < p_end && pi < cooked_world->mesh_parts.size(); ++pi) {
+                        const auto &part = cooked_world->mesh_parts[pi];
+                        if (!part.index_count || part.material >= cooked_world->materials.size()) continue;
+                        const auto &mat = cooked_world->materials[part.material];
+                        if (mat.alpha != eod::assets::AlphaKind::Cutout) continue;
+                        if (mat.texture >= ct.textures.size() || !ct.textures[mat.texture]) continue;
+                        if (mat.texture < ct.tex_non_caster.size() && ct.tex_non_caster[mat.texture]) continue;
+                        plume::RenderDescriptorSet *ds = texture_set(ct.textures[mat.texture].get(), 8);
+                        if (!ds || !static_cast<plume::VulkanDescriptorSet *>(ds)->vk) continue;
+                        if (bound_ate != ds) { list.setGraphicsDescriptorSet(ds, 0); bound_ate = ds; }
+                        if (!pushed) {
+                            fill_gbuf_pc(model, 0.0f, 1.0f);
+                            list.setGraphicsPushConstants(0, &pc, 0, sizeof pc);
+                            pushed = true;
+                        }
+                        list.drawIndexedInstanced(part.index_count, 1, part.first_index, int32_t(part.base_vertex), 0);
+                    }
+                }
+                list.setGraphicsPipelineLayout(maps.gbuf_layout.get());
+                list.setPipeline(maps.gbuf_pipeline.get());
+            }
+        }
+        // Dynamic cars, wheels, buses, deformed meshes, hay bales, props
+        bool any_gbuf_ate = false;
+        for (const SunCaster &caster : input.casters) {
+            if (caster.ate_set) { any_gbuf_ate = true; continue; }
+            fill_gbuf_pc(caster.model, float(caster.surface_kind), caster.is_prelit ? 1.0f : 0.0f);
+            list.setGraphicsPushConstants(0, &pc, 0, sizeof pc);
+            bind_indexed_mesh(list, *caster.buffer, caster.vertex_bytes, caster.index_offset,
+                              caster.index_count * sizeof(uint32_t), caster.vertex_offset);
+            list.drawIndexedInstanced(caster.index_count, 1, 0, 0, 0);
+        }
+        if (any_gbuf_ate && maps.gbuf_ate_pipeline) {
+            list.setGraphicsPipelineLayout(maps.gbuf_ate_layout.get());
+            list.setPipeline(maps.gbuf_ate_pipeline.get());
+            plume::RenderDescriptorSet *bound_ate = nullptr;
+            for (const SunCaster &caster : input.casters) {
+                if (!caster.ate_set) continue;
+                if (bound_ate != caster.ate_set) { list.setGraphicsDescriptorSet(caster.ate_set, 0); bound_ate = caster.ate_set; }
+                fill_gbuf_pc(caster.model, 1.0f, caster.is_prelit ? 1.0f : 0.0f);
+                list.setGraphicsPushConstants(0, &pc, 0, sizeof pc);
+                bind_indexed_mesh(list, *caster.buffer, caster.vertex_bytes, caster.index_offset,
+                                  caster.index_count * sizeof(uint32_t), caster.vertex_offset);
+                list.drawIndexedInstanced(caster.index_count, 1, 0, 0, 0);
+            }
+        }
+        list.setFramebuffer(nullptr);
+    }
+
+    // ---- UPLOAD DECOUPLED GI + ROOF VISIBILITY + NIGHT POOLS + DYNAMIC LOCAL LIGHTS UBO ----
+    auto srgb_to_lin_ch = [](float c) -> float {
+        c = std::clamp(c, 0.0f, 1.0f);
+        return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
+    };
+    auto smoothstep_f = [](float e0, float e1, float x) -> float {
+        const float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+    };
+
+    // Automatic multi-regime detection from real EE fogcol + sun elevation (GAP 4 & 8)
+    const uint32_t fog = input.shadow.fogcol;
+    const float fog_r = float(fog & 0xFFu);
+    const float fog_g = float((fog >> 8) & 0xFFu);
+    const float fog_b = float((fog >> 16) & 0xFFu);
+    const float fog_lum = 0.2126f * fog_r + 0.7152f * fog_g + 0.0722f * fog_b;
+    const float fog_chroma = std::max({fog_r, fog_g, fog_b}) - std::min({fog_r, fog_g, fog_b});
+    const float overcast_t = is_day ? (smoothstep_f(155.0f, 105.0f, fog_lum) * smoothstep_f(32.0f, 10.0f, fog_chroma)) : 0.0f;
+    const float dusk_t = is_day ? std::clamp((0.50f - float(input.sun[1])) / 0.30f, 0.0f, 1.0f) : 0.0f;
+
+    GiShadowConstants ubo{};
+    std::memcpy(ubo.world_ray, world_ray.rows, sizeof ubo.world_ray);
+    ubo.cam_pos_day[0] = float(origin[0]);
+    ubo.cam_pos_day[1] = float(origin[1]);
+    ubo.cam_pos_day[2] = float(origin[2]);
+    ubo.cam_pos_day[3] = is_day ? 1.0f : 0.0f;
+
+    ubo.sun_dir_int[0] = float(input.sun[0]);
+    ubo.sun_dir_int[1] = float(input.sun[1]);
+    ubo.sun_dir_int[2] = float(input.sun[2]);
+    // GAP 8B: Strong sunny daylight Key-to-Fill ratio (~5:1 linear), softened cleanly on Overcast tracks (GAP 4B)
+    const float clear_sun_int = 4.25f + 0.30f * dusk_t;
+    const float overcast_sun_int = 1.45f;
+    ubo.sun_dir_int[3] = is_day ? (clear_sun_int * (1.0f - overcast_t) + overcast_sun_int * overcast_t) : 1.45f;
+
+    // GAP 8C: Warm-Sun Key (creamy daylight / golden dusk) blended with real track VU1 dir light color
+    float sun_r = 1.12f + 0.14f * dusk_t;
+    float sun_g = 1.01f - 0.10f * dusk_t;
+    float sun_b = 0.83f - 0.28f * dusk_t;
+    if (overcast_t > 0.01f) {
+        sun_r = sun_r * (1.0f - overcast_t) + 0.96f * overcast_t;
+        sun_g = sun_g * (1.0f - overcast_t) + 0.98f * overcast_t;
+        sun_b = sun_b * (1.0f - overcast_t) + 1.02f * overcast_t;
+    }
+    if (g_ram && is_day) {
+        float vl[3] = {};
+        std::memcpy(vl, g_ram + 0x004D7C90u, 12);
+        const float max_v = std::max({vl[0], vl[1], vl[2], 1e-4f});
+        if (std::isfinite(max_v) && max_v > 18.0f) {
+            const float nr = srgb_to_lin_ch(vl[0] / max_v);
+            const float ng = srgb_to_lin_ch(vl[1] / max_v);
+            const float nb = srgb_to_lin_ch(vl[2] / max_v);
+            const float keep = 0.28f + 0.25f * dusk_t;
+            sun_r = sun_r * (1.0f - keep) + nr * keep * 1.12f;
+            sun_g = sun_g * (1.0f - keep) + ng * keep * 1.04f;
+            sun_b = sun_b * (1.0f - keep) + nb * keep * 0.96f;
+        }
+    }
+    if (!is_day) { sun_r = 1.04f; sun_g = 0.98f; sun_b = 0.88f; }
+    ubo.sun_col_exp[0] = sun_r;
+    ubo.sun_col_exp[1] = sun_g;
+    ubo.sun_col_exp[2] = sun_b;
+    ubo.sun_col_exp[3] = is_day ? 1.06f : 1.08f;
+
+    maps.last_is_day = is_day;
+    maps.last_night_towers.clear();
+
+    if (is_day) {
+        // GAP 8C: Distinctly Cool-Blue Sky Dome Fill contrasting against Warm Direct Sunlight!
+        float st[3] = {0.14f, 0.40f, 1.08f};
+        float sh[3] = {0.36f, 0.54f, 0.90f};
+        if (dusk_t > 0.01f) {
+            st[0] = st[0] * (1.0f - dusk_t) + 0.18f * dusk_t;
+            st[1] = st[1] * (1.0f - dusk_t) + 0.25f * dusk_t;
+            st[2] = st[2] * (1.0f - dusk_t) + 0.64f * dusk_t;
+            sh[0] = sh[0] * (1.0f - dusk_t) + 0.68f * dusk_t;
+            sh[1] = sh[1] * (1.0f - dusk_t) + 0.46f * dusk_t;
+            sh[2] = sh[2] * (1.0f - dusk_t) + 0.36f * dusk_t;
+        }
+        if (overcast_t > 0.01f) {
+            st[0] = st[0] * (1.0f - overcast_t) + 0.46f * overcast_t;
+            st[1] = st[1] * (1.0f - overcast_t) + 0.50f * overcast_t;
+            st[2] = st[2] * (1.0f - overcast_t) + 0.58f * overcast_t;
+            sh[0] = sh[0] * (1.0f - overcast_t) + 0.54f * overcast_t;
+            sh[1] = sh[1] * (1.0f - overcast_t) + 0.56f * overcast_t;
+            sh[2] = sh[2] * (1.0f - overcast_t) + 0.60f * overcast_t;
+        }
+        if (g_sky_seen && (g_sky_top || g_sky_hor)) {
+            const float tr = srgb_to_lin_ch((g_sky_top & 0xFF) / 255.0f);
+            const float tg = srgb_to_lin_ch(((g_sky_top >> 8) & 0xFF) / 255.0f);
+            const float tb = srgb_to_lin_ch(((g_sky_top >> 16) & 0xFF) / 255.0f);
+            const float hr = srgb_to_lin_ch((g_sky_hor & 0xFF) / 255.0f);
+            const float hg = srgb_to_lin_ch(((g_sky_hor >> 8) & 0xFF) / 255.0f);
+            const float hb = srgb_to_lin_ch(((g_sky_hor >> 16) & 0xFF) / 255.0f);
+            const float tl = std::max(0.2126f * tr + 0.7152f * tg + 0.0722f * tb, 0.05f);
+            const float hl = std::max(0.2126f * hr + 0.7152f * hg + 0.0722f * hb, 0.05f);
+            const float t_gain = std::clamp(0.42f / tl, 0.55f, 1.85f);
+            const float h_gain = std::clamp(0.54f / hl, 0.55f, 1.85f);
+            // Keep clear-day sky dome blue chroma crisp (white clouds in g_sky_top shouldn't wash out blue shadows!)
+            const float sky_w = 0.28f + 0.30f * overcast_t;
+            st[0] = st[0] * (1.0f - sky_w) + tr * t_gain * sky_w;
+            st[1] = st[1] * (1.0f - sky_w) + tg * t_gain * sky_w;
+            st[2] = st[2] * (1.0f - sky_w) + tb * t_gain * sky_w;
+            sh[0] = sh[0] * (1.0f - sky_w) + hr * h_gain * sky_w;
+            sh[1] = sh[1] * (1.0f - sky_w) + hg * h_gain * sky_w;
+            sh[2] = sh[2] * (1.0f - sky_w) + hb * h_gain * sky_w;
+        } else if (ct.has_cooked_sky) {
+            for (int c = 0; c < 3; ++c) {
+                st[c] = st[c] * 0.70f + ct.sky_top_rgb[c] * 0.30f;
+                sh[c] = sh[c] * 0.70f + ct.sky_hor_rgb[c] * 0.30f;
+            }
+        }
+        ubo.sky_top_amb[0] = st[0]; ubo.sky_top_amb[1] = st[1]; ubo.sky_top_amb[2] = st[2];
+        // Clear sunny day uses 0.62 indirect fill so sunlit-vs-cool-blue-shadow separation is unmistakable;
+        // Overcast lifts indirect fill to 1.02 so cloudy tracks look soft & balanced!
+        ubo.sky_top_amb[3] = 0.62f * (1.0f - overcast_t) + 1.02f * overcast_t;
+        ubo.sky_hor_fog[0] = sh[0]; ubo.sky_hor_fog[1] = sh[1]; ubo.sky_hor_fog[2] = sh[2];
+        ubo.sky_hor_fog[3] = 0.0f;
+        const float gl = std::max(0.2126f * ct.ground_rgb[0] + 0.7152f * ct.ground_rgb[1] + 0.0722f * ct.ground_rgb[2], 0.04f);
+        const float gg = std::clamp(0.36f / gl, 0.70f, 2.20f);
+        ubo.ground_meta[0] = ct.ground_rgb[0] * gg;
+        ubo.ground_meta[1] = ct.ground_rgb[1] * gg;
+        ubo.ground_meta[2] = ct.ground_rgb[2] * gg;
+        ubo.ground_meta[3] = float(tile_res);
+    } else {
+        // GAP 7: TRUE MIDNIGHT NIGHT INDIRECT FLOOR (cool deep-indigo sky fill, dark unlit pockets ~18-28/255!)
+        ubo.sky_top_amb[0] = 0.044f; ubo.sky_top_amb[1] = 0.068f; ubo.sky_top_amb[2] = 0.142f;
+        ubo.sky_top_amb[3] = 0.78f;
+        ubo.sky_hor_fog[0] = 0.056f; ubo.sky_hor_fog[1] = 0.074f; ubo.sky_hor_fog[2] = 0.128f;
+        ubo.sky_hor_fog[3] = use_night_atlas ? float(night_towers.size()) : 0.0f;
+        ubo.ground_meta[0] = 0.042f; ubo.ground_meta[1] = 0.040f; ubo.ground_meta[2] = 0.050f;
+        ubo.ground_meta[3] = float(tile_res);
+        if (use_night_atlas) {
+            for (size_t ti = 0; ti < night_towers.size(); ++ti) {
+                const auto &nt = night_towers[ti];
+                const auto &tb = nt.view.box[0];
+                auto &gt = ubo.towers[ti];
+                gt.axis_x[0] = float(nt.view.axis[0][0]); gt.axis_x[1] = float(nt.view.axis[0][1]); gt.axis_x[2] = float(nt.view.axis[0][2]);
+                gt.axis_x[3] = float(tb.center[0] - dot(nt.view.axis[0], origin));
+                gt.axis_y[0] = float(nt.view.axis[1][0]); gt.axis_y[1] = float(nt.view.axis[1][1]); gt.axis_y[2] = float(nt.view.axis[1][2]);
+                gt.axis_y[3] = float(tb.center[1] - dot(nt.view.axis[1], origin));
+                gt.axis_z[0] = float(nt.view.axis[2][0]); gt.axis_z[1] = float(nt.view.axis[2][1]); gt.axis_z[2] = float(nt.view.axis[2][2]);
+                gt.axis_z[3] = float(tb.center[2] - tb.half_depth - dot(nt.view.axis[2], origin));
+                gt.params[0] = float(2.0 * tb.radius);
+                gt.params[1] = float(0.5 / tb.half_depth);
+                gt.params[2] = float(nt.weight);
+                gt.params[3] = float(ti);
+                gt.pos_r[0]  = float(nt.world_pos[0]); gt.pos_r[1] = float(nt.world_pos[1]); gt.pos_r[2] = float(nt.world_pos[2]);
+                // Arena-calibrated motivated stadium floodlight throw radius:
+                // Tight 28-32m pools on compact stadiums (Anoka) so unlit infield grass stays dark,
+                // scaling cleanly up to 48-54m on wide fairground ovals (Hastings) where poles sit 45-65m out!
+                const float pole_h = std::max(10.0f, float(nt.world_pos[1] - origin[1]));
+                const float hdx = float(nt.world_pos[0] - origin[0]);
+                const float hdz = float(nt.world_pos[2] - origin[2]);
+                const float hdist = std::sqrt(hdx * hdx + hdz * hdz);
+                const float eff_r = (pole_h >= 17.5f)
+                    ? std::clamp(std::max(pole_h * 2.50f, hdist * 0.85f), 42.0f, 56.0f)
+                    : std::clamp(pole_h * 1.95f, 26.0f, 34.0f);
+                gt.pos_r[3]  = eff_r;
+                // Warm stadium halide/sodium key lamps contrasting cleanly against cool deep-indigo night fill!
+                // True physical fixture power scaled by pole tower class (tall outer masts vs shorter infield poles)
+                const bool warm = (ti & 1u) == 0u;
+                gt.col_i[0]  = warm ? 1.15f : 1.04f;
+                gt.col_i[1]  = warm ? 0.98f : 0.99f;
+                gt.col_i[2]  = warm ? 0.74f : 0.87f;
+                // Down-weight far back-side poles (>60m away on compact tracks) so unlit infield never gets washed!
+                const float prox_w = (pole_h >= 17.5f)
+                    ? (0.75f + 0.45f * float(nt.weight))
+                    : std::clamp(float(nt.weight) * 1.35f, 0.22f, 1.05f);
+                gt.col_i[3]  = (pole_h >= 17.5f ? 22.0f : 12.5f) * prox_w;
+                maps.last_night_towers.push_back({{gt.pos_r[0], gt.pos_r[1], gt.pos_r[2]}, eff_r, float(nt.weight)});
+            }
+        }
+    }
+
+    // GAP 6: Merge current-frame & previous-frame dynamic local point lights (captures particles/flames/bus lights
+    // submitted both before AND after ShadowComposite!) and pack up to 8 nearest to the camera!
+    std::vector<SunDynLight> all_dyn = maps.dyn_lights_prev;
+    all_dyn.insert(all_dyn.end(), maps.dyn_lights_cur.begin(), maps.dyn_lights_cur.end());
+    maps.dyn_lights_prev = std::move(maps.dyn_lights_cur);
+    maps.dyn_lights_cur.clear();
+    uint32_t n_dyn = 0;
+    if (!all_dyn.empty()) {
+        std::vector<std::pair<float, size_t>> order;
+        order.reserve(all_dyn.size());
+        for (size_t di = 0; di < all_dyn.size(); ++di) {
+            const auto &dl = all_dyn[di];
+            const float dx = dl.pos[0] - float(origin[0]);
+            const float dy = dl.pos[1] - float(origin[1]);
+            const float dz = dl.pos[2] - float(origin[2]);
+            const float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 < 85.0f * 85.0f) order.push_back({d2, di});
+        }
+        std::sort(order.begin(), order.end());
+        n_dyn = static_cast<uint32_t>(std::min<size_t>(order.size(), 8u));
+        for (uint32_t i = 0; i < n_dyn; ++i) {
+            const auto &dl = all_dyn[order[i].second];
+            ubo.dyn_lights[i].pos_r[0] = dl.pos[0];
+            ubo.dyn_lights[i].pos_r[1] = dl.pos[1];
+            ubo.dyn_lights[i].pos_r[2] = dl.pos[2];
+            ubo.dyn_lights[i].pos_r[3] = dl.radius;
+            ubo.dyn_lights[i].col_i[0] = dl.col[0];
+            ubo.dyn_lights[i].col_i[1] = dl.col[1];
+            ubo.dyn_lights[i].col_i[2] = dl.col[2];
+            ubo.dyn_lights[i].col_i[3] = dl.intensity * (is_day ? 0.65f : 1.25f);
+        }
+    }
+
+    ubo.extra[0] = float(maps.mask_scale);
+    ubo.extra[1] = dusk_t;
+    ubo.extra[2] = overcast_t;
+    ubo.extra[3] = float(n_dyn);
+    ubo.sky_vis_box[0] = float(maps.cached_sky_vis.cx);
+    ubo.sky_vis_box[1] = float(maps.cached_sky_vis.cz);
+    ubo.sky_vis_box[2] = float(maps.cached_sky_vis.top_y);
+    ubo.sky_vis_box[3] = float(1.0 / std::max(maps.cached_sky_vis.span_y, 1.0));
+    ubo.sky_vis_meta[0] = float(0.5 / std::max(maps.cached_sky_vis.radius, 1.0));
+    ubo.sky_vis_meta[1] = (have_cooked && maps.sky_vis_history.valid) ? 1.0f : 0.0f;
+    ubo.sky_vis_meta[2] = float(kSkyVisResolution);
+    ubo.sky_vis_meta[3] = is_day ? 0.85f : 0.45f; // GAP 3 SSGI bounce strength
+
+    if (void *dst = maps.night_ubo->map()) {
+        std::memcpy(dst, &ubo, sizeof ubo);
+        maps.night_ubo->unmap();
+    }
+
+    // ---- COPY ALBEDO BEFORE PASS 2A (so Pass 2A SSGI & Pass 2B Composite share exact zero-cost copy!) ----
+    const RenderTextureBarrier copy_in[] = {
+        {color, RenderTextureLayout::COPY_SOURCE},
+        {maps.albedo_copy.get(), RenderTextureLayout::COPY_DEST},
+    };
+    list.barriers(RenderBarrierStage::COPY, copy_in, 2);
+    const RenderBox full_box(0, 0, int32_t(surface.width), int32_t(surface.height));
+    list.copyTextureRegion(RenderTextureCopyLocation::Subresource(maps.albedo_copy.get(), 0),
+                           RenderTextureCopyLocation::Subresource(color, 0), 0, 0, 0, &full_box);
+
+    // ---- PASS 2A: 3-MRT SHADOW + BENT-NORMAL GTAO + SSGI/CONTACT MASK ----
     std::memcpy(pc.ray, ray.rows, sizeof pc.ray);
     for (size_t i = 0; i < 2; ++i) {
         const Box &box = view.box[i];
@@ -2956,65 +3999,97 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
     }
     pc.depth_fade[2] = kFarFadeStart;
     pc.depth_fade[3] = kFarFadeEnd;
-    const bool use_linear_hdr_mask = false;
     pc.transition[0] = kNearBlendStart;
     pc.transition[1] = kNearBlendEnd;
     pc.transition[2] = camera.near_z;
-    pc.transition[3] = res;
+    pc.transition[3] = float(res);
 
-    if (use_linear_hdr_mask) {
-        const uint32_t mw = maps.mask_size[0], mh = maps.mask_size[1];
-        pc.surface[0] = 1.0f / (float)mw;
-        pc.surface[1] = 1.0f / (float)mh;
-        pc.surface[2] = 1.0f + (float)maps.mask_scale; // >= 2.0 activates R8 linear-HDR mask mode
-        const float shadow_base = sun_cascades::daylight(input.shadow.fogcol) ? 0.96f : 0.78f;
-        pc.surface[3] = shadow_base * std::clamp((float)g_config.modern_shadows / 100.0f, 0.0f, 1.25f);
+    const int eff_mode = (dbg_mode != 0) ? dbg_mode : (env_mask ? 1 : 0);
+    pc.surface[0] = 1.0f / surface.width;
+    pc.surface[1] = 1.0f / surface.height;
+    pc.surface[2] = (eff_mode == 1) ? 1.0f : (eff_mode == 2 ? 2.0f : (eff_mode == 4 ? 4.0f : 0.0f));
+    pc.surface[3] = std::clamp((float)g_config.modern_shadows / 100.0f, 0.0f, 1.0f);
 
-        const RenderTextureBarrier ready[] = {
-            {maps.depth[0].get(), sampled},
-            {maps.depth[1].get(), sampled},
-            {maps.shadow_mask.get(), RenderTextureLayout::COLOR_WRITE}};
-        list.barriers(graphics, ready, 3);
-        list.setFramebuffer(maps.mask_fb.get());
-        list.setViewports(RenderViewport(0, 0, mw, mh));
-        list.setScissors(RenderRect(0, 0, mw, mh));
-        list.setGraphicsPipelineLayout(maps.receiver_layout.get());
-        list.setPipeline(maps.mask_pipeline.get());
-        list.setGraphicsDescriptorSet(maps.receiver_set.get(), 0);
-        list.setGraphicsPushConstants(0, &pc, 0, sizeof pc);
-        list.drawInstanced(3, 1, 0, 0);
-        list.setFramebuffer(nullptr);
-        const RenderTextureBarrier mask_done(maps.shadow_mask.get(), sampled);
-        list.barriers(graphics, &mask_done, 1);
-        maps.mask_valid_vb = g_r.vb;
-    } else {
-        pc.surface[0] = 1.0f / surface.width;
-        pc.surface[1] = 1.0f / surface.height;
-        pc.surface[2] = mask ? 1.0f : 0.0f;
-        const float shadow_base = sun_cascades::daylight(input.shadow.fogcol) ? 0.56f : 0.38f;
-        pc.surface[3] = shadow_base * std::clamp((float)g_config.modern_shadows / 100.0f, 0.0f, 1.25f);
+    const uint32_t mscale = std::max(1u, maps.mask_scale);
+    const int32_t m_x0 = std::clamp(sc_x0 / int32_t(mscale), 0, int32_t(maps.mask_size[0]));
+    const int32_t m_y0 = std::clamp(sc_y0 / int32_t(mscale), 0, int32_t(maps.mask_size[1]));
+    const int32_t m_x1 = std::clamp((sc_x1 + int32_t(mscale) - 1) / int32_t(mscale), m_x0 + 1, int32_t(maps.mask_size[0]));
+    const int32_t m_y1 = std::clamp((sc_y1 + int32_t(mscale) - 1) / int32_t(mscale), m_y0 + 1, int32_t(maps.mask_size[1]));
 
-        const RenderTextureBarrier ready[] = {{maps.depth[0].get(), sampled}, {maps.depth[1].get(), sampled},
-                                               {color, RenderTextureLayout::COLOR_WRITE}};
-        list.barriers(graphics, ready, 3);
-        list.setFramebuffer(maps.scene_framebuffer.get());
-        list.setViewports(RenderViewport(0, 0, surface.width, surface.height));
-        list.setScissors(RenderRect(0, 0, 640 * surface.scale, 448 * surface.scale));
-        list.setGraphicsPipelineLayout(maps.receiver_layout.get());
-        list.setPipeline(maps.receiver_pipeline.get());
-        list.setGraphicsDescriptorSet(maps.receiver_set.get(), 0);
-        list.setGraphicsPushConstants(0, &pc, 0, sizeof pc);
-        list.drawInstanced(3, 1, 0, 0);
-        list.setFramebuffer(nullptr);
-    }
+    const RenderTextureBarrier mask_in[] = {
+        {maps.depth[0].get(), sampled},
+        {maps.depth[1].get(), sampled},
+        {maps.albedo_copy.get(), sampled},
+        {maps.gbuf_normal.get(), sampled},
+        {maps.shadow_mask.get(), RenderTextureLayout::COLOR_WRITE},
+        {maps.ao_mask.get(),     RenderTextureLayout::COLOR_WRITE},
+        {maps.gi_mask.get(),     RenderTextureLayout::COLOR_WRITE},
+    };
+    list.barriers(graphics, mask_in, 7);
+    list.setFramebuffer(maps.mask_fb.get());
+    list.setViewports(RenderViewport(0, 0, float(maps.mask_size[0]), float(maps.mask_size[1])));
+    list.setScissors(RenderRect(m_x0, m_y0, m_x1, m_y1));
+    list.setGraphicsPipelineLayout(maps.receiver_layout.get());
+    list.setPipeline(maps.mask_pipeline.get());
+    list.setGraphicsDescriptorSet(maps.receiver_set.get(), 0);
+    list.setGraphicsPushConstants(0, &pc, 0, sizeof pc);
+    list.drawInstanced(3, 1, 0, 0);
+    list.setFramebuffer(nullptr);
+
+    // ---- PASS 2B: DECOUPLED GI + ROOF OCCLUSION + BILATERAL BENT-NORMAL AO & SSGI + DIRECT SHADOWS ----
+    const RenderTextureBarrier comp_in[] = {
+        {maps.shadow_mask.get(), sampled},
+        {maps.ao_mask.get(),     sampled},
+        {maps.gi_mask.get(),     sampled},
+        {maps.gbuf_depth.get(),  sampled},
+        {maps.sky_vis_depth.get(), sampled},
+        {color, RenderTextureLayout::COLOR_WRITE},
+    };
+    list.barriers(graphics, comp_in, 6);
+    list.setFramebuffer(maps.scene_framebuffer.get());
+    list.setViewports(RenderViewport(0, 0, float(surface.width), float(surface.height)));
+    list.setScissors(RenderRect(sc_x0, sc_y0, sc_x1, sc_y1));
+    list.setGraphicsPipelineLayout(maps.composite_layout.get());
+    list.setPipeline(maps.composite_pipeline.get());
+    list.setGraphicsDescriptorSet(maps.composite_set.get(), 0);
+    list.setGraphicsPushConstants(0, &pc, 0, sizeof pc);
+    list.drawInstanced(3, 1, 0, 0);
+    list.setFramebuffer(nullptr);
 
     const auto drawn = ++maps.resolved;
+    const double cpu_ms = static_cast<double>(platform_time_us() - t_start_us) * 0.001;
+    {
+        std::lock_guard<std::mutex> lk(g_shadow_lab_mtx);
+        g_shadow_lab_stats.passes = drawn;
+        g_shadow_lab_stats.frame = input.shadow.frame;
+        g_shadow_lab_stats.width = surface.width;
+        g_shadow_lab_stats.height = surface.height;
+        g_shadow_lab_stats.resolution = res;
+        g_shadow_lab_stats.debug_mode = eff_mode;
+        g_shadow_lab_stats.is_day = is_day;
+        g_shadow_lab_stats.cut_invalidated = cut_invalidated;
+        g_shadow_lab_stats.far_updated = update_far;
+        g_shadow_lab_stats.sun_dir[0] = static_cast<float>(input.sun[0]);
+        g_shadow_lab_stats.sun_dir[1] = static_cast<float>(input.sun[1]);
+        g_shadow_lab_stats.sun_dir[2] = static_cast<float>(input.sun[2]);
+        g_shadow_lab_stats.opacity = pc.surface[3];
+        g_shadow_lab_stats.near_world = counts[0][0];
+        g_shadow_lab_stats.near_queue = counts[0][1];
+        g_shadow_lab_stats.far_world = counts[1][0];
+        g_shadow_lab_stats.far_queue = counts[1][1];
+        g_shadow_lab_stats.night_tower_count = use_night_atlas ? static_cast<uint32_t>(night_towers.size()) : 0u;
+        g_shadow_lab_stats.suppressed_ps2_shadows = maps.suppressed_ps2_shadows;
+        g_shadow_lab_stats.suppressed_fake_shadows = maps.suppressed_fake_shadows;
+        g_shadow_lab_stats.cpu_ms = cpu_ms;
+    }
     if (drawn <= 8 || drawn % 120 == 0)
-        std::fprintf(stderr, "[sun] pass %llu frame=%llu scale=%d near=%u world/%u queue far=%u world/%u queue "
-                             "sun=%.4f,%.4f,%.4f fog=%06x before-kind=%u\n",
+        std::fprintf(stderr, "[sun] pass %llu frame=%llu scale=%d near=%u/%u far=%u/%u night_towers=%u dyn=%u "
+                             "sun=%.3f,%.3f,%.3f fog=%06x ov=%.2f sc=(%d,%d,%d,%d) cpu=%.2fms\n",
                      static_cast<unsigned long long>(drawn), static_cast<unsigned long long>(input.shadow.frame), surface.scale,
                      counts[0][0], counts[0][1], counts[1][0], counts[1][1],
-                     input.sun[0], input.sun[1], input.sun[2], input.shadow.fogcol, boundary);
+                     use_night_atlas ? static_cast<unsigned>(night_towers.size()) : 0u, n_dyn,
+                     input.sun[0], input.sun[1], input.sun[2], input.shadow.fogcol, overcast_t,
+                     input.sc[0], input.sc[1], input.sc[2], input.sc[3], cpu_ms);
     return counts[0][0] + counts[0][1] + counts[1][0] + counts[1][1] + 1;
 }
 void flush_shadows(bool ordered_composite = false) {
@@ -3041,6 +4116,24 @@ void flush_shadows(bool ordered_composite = false) {
         g_r.shadow_pending.clear();
         return;
     }
+    // Replace legacy PS2 blocky shadow-volume pass cleanly with real-time Plume Sun Cascades
+    // whenever ordered_composite + sun_cascades_enabled() is active (mode 3 keeps stock PS2 shadows for A/B).
+    const bool replace_with_plume_cascades = ordered_composite && sun_cascades_enabled() &&
+                                             !g_config.remaster_engine &&
+                                             g_shadow_debug_mode.load(std::memory_order_relaxed) != 3;
+    if (replace_with_plume_cascades) {
+        for (const Item &it : g_r.shadow_pending) {
+            FrameStats &fs = g_frames[it.p.frame];
+            fs.drawn++;
+            fs.k_drawn[KIND_SHADOW]++;
+        }
+        g_r.sun_maps.suppressed_ps2_shadows += g_r.shadow_pending.size();
+        arm_sun_cascades(s, g_r.shadow_pending.front().p);
+        gs::hw::native_end();
+        g_r.shadow_pending.clear();
+        return;
+    }
+
     // Stage R5 A3 / S5: decoupled shadow accumulation target. Keeps 100% pixel-identical behavior
     // at RenderScale 1..3 (Classic/P6 parity) while capping 4K/6x/8x shadow accumulation fill-rate
     // cleanly via compute_shadow_target_extent (override via EOD_SHADOW_SCALE).
@@ -3293,7 +4386,8 @@ void flush_shadows(bool ordered_composite = false) {
         sh_draws++;
         cl->setFramebuffer(nullptr);
     }
-    if (ordered_composite && sun_cascades_enabled() && g_config.plume_modern && !g_config.remaster_engine)
+    if (ordered_composite && sun_cascades_enabled() && !g_config.remaster_engine &&
+        g_shadow_debug_mode.load(std::memory_order_relaxed) != 3)
         arm_sun_cascades(s, p0);
     gpu_timer_end((VkCommandBuffer)s.cmd, gpu_q, sh_draws);
     plume::RenderTextureBarrier out[2] = {plume::RenderTextureBarrier(color, plume::RenderTextureLayout::GENERAL),
@@ -3979,7 +5073,7 @@ void flush() {
                                          plume::RenderTextureBarrier(depth, plume::RenderTextureLayout::DEPTH_WRITE)};
     cl->barriers(plume::RenderBarrierStage::GRAPHICS, in, depth ? 2 : 1);
     const bool modern = g_config.plume_modern && !g_config.remaster_engine;  // stage R6: one look per flush; Remaster uses Classic 2D/UI path
-    const bool capture_sun = modern && sun_cascades_enabled() && sun_scene_target(tg);
+    const bool capture_sun = !g_config.remaster_engine && sun_cascades_enabled() && sun_scene_target(tg);
     if (g_vfx_budget_vb != g_r.vb) {
         g_vfx_budget_vb = g_r.vb;
         g_vfx_billboards_this_vb = 0;
@@ -4131,6 +5225,10 @@ void flush() {
             FrameStats &fs = *last_fs;
             if (!culled_flags.empty() && culled_flags[item_idx]) {
                 if (it.world_strip.texture) ++g_world_strip_recorded_by_view[it.sc[1]];
+                if (capture_sun) {
+                observe_sun_caster(it, tg, s);
+                observe_dynamic_light(it);
+            }
                 if (!it.second) {
                     fs.culled++;
                     fs.drawn++;
@@ -4146,7 +5244,15 @@ void flush() {
                 fs.empty++;
                 continue;
             }
-            if (!tg.depth) it.pipeline &= ~0xF0u;
+            // Suppress legacy PS2 baked fake_shadow decal blobs when real-time Plume shadows are active.
+        if (capture_sun && g_shadow_debug_mode.load(std::memory_order_relaxed) != 3 &&
+            it.tex && it.tex->mat >= 0 && g_mats[(size_t)it.tex->mat].surface == "fake_shadow") {
+            ++g_r.sun_maps.suppressed_fake_shadows;
+            fs.drawn++;
+            fs.k_drawn[it.p.kind % KIND_COUNT]++;
+            continue;
+        }
+        if (!tg.depth) it.pipeline &= ~0xF0u;
             PushConstants &pc = it.pc;
             const double kx = (0.5 - it.ox) * inv_gw2 - 1.0, ky = (0.5 - it.oy) * inv_gh2 - 1.0;
             const double ws = it.p.w_scale > 0 ? (double)it.p.w_scale : 1.0;
@@ -4160,6 +5266,56 @@ void flush() {
                 it.tex && !it.tex->replacement_id && it.tex->guest_levels > 1 && (pc.mode[0] & M_ATE) &&
                 !(pc.mode[0] & M_SPEC) && gw > 0 && gw < 4096 && gh > 0 && gh < 4096) {
                 pc.mode[3] = 0x20000000u | (uint32_t)gw | (uint32_t)gh << 12;
+            }
+            // Phase 1: Decouple PS2 VU1 vertex lighting on race vehicles/props into pure un-baked albedo
+            // (including Pass 2 / it.second of AFAIL car bodies so 100% of painted panels decouple cleanly!).
+            const bool was_car_body_spec = (pc.mode[0] & M_SPEC) != 0;
+            if (capture_sun && decoupled_gi_active() && it.p.kind == KIND_QUEUE &&
+                (!it.second || was_car_body_spec || it.p.program == 0x2E0) &&
+                it.mesh && !it.mesh->cpu->vertices.empty() && it.mesh->cpu->vertices[0].n[3] != 0) {
+                const Material *mat = it.tex && it.tex->mat >= 0 ? &g_mats[static_cast<size_t>(it.tex->mat)] : nullptr;
+                const bool shaded_q = (!mat) || (mat->cls != C_GLASS && mat->cls != C_WATER && mat->cls != C_UNLIT &&
+                                                 !(mat->cls >= C_VFX_FIRE && mat->cls <= C_VFX_SPARK) && !mat->emissive);
+                const bool custom_livery = was_car_body_spec && ((pc.mode[2] & 0xC0000000u) == 0xC0000000u);
+                const bool valid_sc = (it.sc[2] - it.sc[0] >= 120) && (it.sc[3] - it.sc[1] >= 100);
+                if (shaded_q && valid_sc && !custom_livery) {
+                    pc.ambient[0] = 128.0f; pc.ambient[1] = 128.0f; pc.ambient[2] = 128.0f;
+                    pc.diffuse[0] = 0.0f;   pc.diffuse[1] = 0.0f;   pc.diffuse[2] = 0.0f;
+                    if (was_car_body_spec) {
+                        pc.mode[0] &= ~(M_SPEC | (3u << M_TFX_SHIFT));
+                        pc.mode[3] = 0u; // CRITICAL: clear half-vector hz bits so bit 31 never triggers shadow_ps(S_ON)!
+                        pc.ambient[3] = 128.0f;
+                    }
+                }
+            }
+            // GAP 9: Transparent Dust & Smoke GI Shading at Night (zero glowing 2004 beige dust in dark pockets!)
+            if (decoupled_gi_active() && !g_r.sun_maps.last_is_day &&
+                (it.p.kind == KIND_PARTICLE || it.p.kind == KIND_SPRITE) && !it.second && it.mesh && it.mesh->cpu) {
+                const Material *mat = it.tex && it.tex->mat >= 0 ? &g_mats[static_cast<size_t>(it.tex->mat)] : nullptr;
+                const uint32_t bcls = it.pipeline & 15u;
+                const bool is_add_vfx = (it.pipeline & K_GENERIC)
+                    ? ((((it.pipeline >> 20) & 3u) == 0u) && (((it.pipeline >> 18) & 3u) == 1u))
+                    : (bcls == B_ADD || bcls == B_DST_ADD);
+                const bool is_emissive_vfx = is_add_vfx || (mat && (mat->cls == C_VFX_FIRE || mat->cls == C_VFX_SPARK || mat->emissive));
+                if (!is_emissive_vfx && !(pc.mode[0] & M_FGE)) {
+                    const auto &c = it.mesh->sun_bounds.center;
+                    float pool_lit = 0.18f; // deep midnight floor
+                    for (const auto &tw : g_r.sun_maps.last_night_towers) {
+                        const float dx = tw.pos[0] - float(c[0]);
+                        const float dy = tw.pos[1] - float(c[1]);
+                        const float dz = tw.pos[2] - float(c[2]);
+                        const float d = std::sqrt(std::max(dx * dx + dy * dy + dz * dz, 1.0f));
+                        const float rn = d / std::max(tw.radius, 16.0f);
+                        const float inv_sq = 1.0f / (1.0f + rn * rn * 1.75f);
+                        const float cone = std::clamp((dy / d - 0.08f) / 0.34f, 0.0f, 1.0f);
+                        pool_lit += inv_sq * (0.24f + 0.76f * cone) * 0.65f;
+                    }
+                    const uint32_t F = static_cast<uint32_t>(std::clamp(pool_lit, 0.22f, 0.92f) * 255.0f);
+                    // Blend toward deep cool midnight indigo (8, 13, 28) via existing M_FGE hardware path (zero shader churn!)
+                    pc.mode[0] |= M_FGE;
+                    pc.mode[1] = (pc.mode[1] & 0xFFu) | (8u << 8) | (13u << 16) | (28u << 24);
+                    pc.mode[2] = (pc.mode[2] & ~0xFF00u) | ((F & 0xFFu) << 8);
+                }
             }
             if (!it.second) {
                 g_draws_all++;
@@ -4175,7 +5331,7 @@ void flush() {
             const uint32_t wms_mode = (pc.mode[0] >> M_WMS_SHIFT) & 3u;
             const uint32_t wmt_mode = (pc.mode[0] >> M_WMT_SHIFT) & 3u;
             const bool is_hud_or_shadow = it.p.kind == KIND_HUD || it.p.kind == KIND_SHADOW;
-            const bool is_car_body_spec = (pc.mode[0] & M_SPEC) != 0;
+            const bool is_car_body_spec = was_car_body_spec;
             const bool has_live_livery = it.p.livery_id != 0 && it.tex && it.tex->replacement_id == it.p.livery_id;
             // Detail High/Maximum: car bodies take the trilinear + anisotropic sampler over the full
             // chain (full resolution wherever the screen resolves it, no minification shimmer).
@@ -4263,6 +5419,10 @@ void flush() {
                                       (it.p.kind == KIND_WORLD || it.p.kind == KIND_QUEUE);
             meta.key_hash = batch::compute_batch_key_hash(meta);
             g_r.batch_meta.push_back(meta);
+            if (capture_sun) {
+                observe_sun_caster(it, tg, s);
+                observe_dynamic_light(it);
+            }
         }
         if (visual_inspector::is_active() || visual_inspector::is_capture_requested()) {
             const bool want_cache = visual_inspector::is_active();
@@ -4505,7 +5665,10 @@ void flush() {
         FrameStats &fs = *last_fs;
         if (!culled_flags.empty() && culled_flags[item_idx]) {
             if (it.world_strip.texture) ++g_world_strip_recorded_by_view[it.sc[1]];
-            if (capture_sun) observe_sun_caster(it, tg, s);
+            if (capture_sun) {
+                observe_sun_caster(it, tg, s);
+                observe_dynamic_light(it);
+            }
             if (!it.second) {
                 fs.culled++;
                 fs.drawn++;
@@ -4519,6 +5682,14 @@ void flush() {
             fs.drawn++;
             fs.k_drawn[it.p.kind % KIND_COUNT]++;
             fs.empty++;
+            continue;
+        }
+        // Suppress legacy PS2 baked fake_shadow decal blobs when real-time Plume shadows are active.
+        if (capture_sun && g_shadow_debug_mode.load(std::memory_order_relaxed) != 3 &&
+            it.tex && it.tex->mat >= 0 && g_mats[(size_t)it.tex->mat].surface == "fake_shadow") {
+            ++g_r.sun_maps.suppressed_fake_shadows;
+            fs.drawn++;
+            fs.k_drawn[it.p.kind % KIND_COUNT]++;
             continue;
         }
         if (!tg.depth) it.pipeline &= ~0xF0u;
@@ -4855,7 +6026,8 @@ void finish_sun_cascades(uint64_t frame, uint32_t boundary) {
     if (!input.armed) return;
     flush();
     const uint64_t df = frame >= input.camera.frame ? (frame - input.camera.frame) : (input.camera.frame - frame);
-    if (!input.armed || df > 3 || !input.have_sun || !g_config.plume_modern || g_config.remaster_engine) {
+    if (!input.armed || df > 3 || !input.have_sun || g_config.remaster_engine ||
+        g_shadow_debug_mode.load(std::memory_order_relaxed) == 3) {
         static uint32_t guarded = 0;
         if (++guarded <= 8 || guarded % 120 == 0)
             std::fprintf(stderr, "[sun] foreground guard scene=%llu next=%llu kind=%u lit=%d armed=%d\n",
@@ -6102,7 +7274,9 @@ void end_vblank(uint64_t) {}
 void begin_object(const Packet &p) {
     finalize();
 #ifdef EOD_PLUME
-    if (g_r.sun_view.armed && p.kind != KIND_QUEUE && p.kind != KIND_WORLD && p.kind != KIND_SHADOW)
+    if (g_r.sun_view.armed &&
+        (p.kind == KIND_FLARE || p.kind == KIND_PARTICLE || p.kind == KIND_SPRITE ||
+         p.kind == KIND_HUD || p.kind == KIND_COCKPIT))
         finish_sun_cascades(p.frame, p.kind);
     if (g_config.remaster_engine && g_r.remaster_3d_seen && !g_r.remaster_drawn &&
         (p.kind == KIND_HUD || p.kind == KIND_COCKPIT))
@@ -6337,11 +7511,21 @@ void invalidate_surface_wrappers() {
     g_r.shadow_mask.h = 0;
     g_r.sun_view.reset();
     g_r.sun_maps.receiver_set.reset();
+    g_r.sun_maps.composite_set.reset();
     g_r.sun_maps.scene_framebuffer.reset();
     g_r.sun_maps.scene_color.reset();
     g_r.sun_maps.scene_depth.reset();
     g_r.sun_maps.shadow_mask.reset();
+    g_r.sun_maps.ao_mask.reset();
+    g_r.sun_maps.gi_mask.reset();
+    g_r.sun_maps.albedo_copy.reset();
+    g_r.sun_maps.gbuf_normal.reset();
+    g_r.sun_maps.gbuf_depth.reset();
+    g_r.sun_maps.sky_vis_depth.reset();
+    g_r.sun_maps.sky_vis_fb.reset();
+    g_r.sun_maps.sky_vis_history = {};
     g_r.sun_maps.mask_fb.reset();
+    g_r.sun_maps.gbuf_fb.reset();
     g_r.sun_maps.color_image = 0;
     g_r.sun_maps.depth_image = 0;
     g_r.sun_maps.size[0] = g_r.sun_maps.size[1] = 0;
@@ -6382,10 +7566,13 @@ bool gs_shadow_boundary(ShadowPass pass) {
             // The preceding view's work must be complete before changing its target.
             flush();
             g_r.split_shadow_view = -1;
-            view.reset();
             if (!g_r.has_main_target || g_r.main_sc[0] != viewport.x || g_r.main_sc[1] != viewport.y ||
-                g_r.main_sc[2] != viewport.x + viewport.width - 1 || g_r.main_sc[3] != viewport.y + viewport.height - 1)
+                g_r.main_sc[2] != viewport.x + viewport.width - 1 || g_r.main_sc[3] != viewport.y + viewport.height - 1) {
+                view.reset();
                 return false;
+            }
+            view.prepared = view.valid;
+            view.armed = false;
             g_r.split_shadow_view = index;
         } else {
             const bool prepared = g_r.split_shadow_view == index;
@@ -6399,16 +7586,16 @@ bool gs_shadow_boundary(ShadowPass pass) {
                                                          rt[4] == viewport.width && rt[5] == viewport.height;
                                               });
             if (!same_view) return false;
-            flush_shadows();
+            flush_shadows(true);
             flush();
+            if (!view.armed) view.reset();
         }
         return true;
     }
     g_r.split_shadow_view = -1;
     if (pass == ShadowPass::Prepare) {
         flush();
-        const bool ordered_scene = view.valid && view.target == g_r.main_target && view.xy == g_r.main_xy &&
-                                   !view.camera.fge;
+        const bool ordered_scene = view.valid && view.target == g_r.main_target && view.xy == g_r.main_xy;
         g_r.hybrid_shadow_prepared = !native_only() && ordered_scene;
         if (!native_only() && !g_r.hybrid_shadow_prepared) {
             view.reset();
@@ -6637,6 +7824,12 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
     }
     ct.textures.clear();
     ct.tex_additive.clear();
+    ct.tex_fake_shadow.clear();
+    ct.tex_non_caster.clear();
+    ct.ground_rgb[0] = 0.26f; ct.ground_rgb[1] = 0.21f; ct.ground_rgb[2] = 0.16f;
+    ct.sky_top_rgb[0] = 0.22f; ct.sky_top_rgb[1] = 0.42f; ct.sky_top_rgb[2] = 0.80f;
+    ct.sky_hor_rgb[0] = 0.58f; ct.sky_hor_rgb[1] = 0.68f; ct.sky_hor_rgb[2] = 0.82f;
+    ct.has_cooked_sky = false;
     ct.draws.clear();
     {
         std::lock_guard<std::mutex> lk(g_r.pick_mtx);
@@ -6663,7 +7856,42 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
     auto ib = g_r.dev->createBuffer(plume::RenderBufferDesc::UploadBuffer(ib_bytes, plume::RenderBufferFlag::INDEX));
     if (!vb || !ib) return false;
     if (void *dst = vb->map()) {
-        std::memcpy(dst, verts.data(), vb_bytes);
+        if (!room) {
+            // Compute true area-weighted 3D normals for prelit track vertices (n[3] == 0) into n[0..2]
+            // while preserving n[3] == 0 so stock Classic (shadow.debug == 3) remains 100% bit-identical!
+            std::vector<eod::assets::Vertex> vcopy(verts.begin(), verts.end());
+            std::vector<float> nx(vcopy.size(), 0.0f), ny(vcopy.size(), 0.0f), nz(vcopy.size(), 0.0f);
+            for (const auto &part : world->mesh_parts) {
+                const uint32_t i_end = std::min<uint32_t>(part.first_index + part.index_count, uint32_t(indices.size()));
+                for (uint32_t ii = part.first_index; ii + 2 < i_end; ii += 3) {
+                    const uint32_t ia = uint32_t(int64_t(part.base_vertex) + indices[ii + 0]);
+                    const uint32_t ib = uint32_t(int64_t(part.base_vertex) + indices[ii + 1]);
+                    const uint32_t ic = uint32_t(int64_t(part.base_vertex) + indices[ii + 2]);
+                    if (ia >= vcopy.size() || ib >= vcopy.size() || ic >= vcopy.size()) continue;
+                    const float *pa = vcopy[ia].p, *pb = vcopy[ib].p, *pc_v = vcopy[ic].p;
+                    const float e1x = pb[0] - pa[0], e1y = pb[1] - pa[1], e1z = pb[2] - pa[2];
+                    const float e2x = pc_v[0] - pa[0], e2y = pc_v[1] - pa[1], e2z = pc_v[2] - pa[2];
+                    const float fnx = e1y * e2z - e1z * e2y;
+                    const float fny = e1z * e2x - e1x * e2z;
+                    const float fnz = e1x * e2y - e1y * e2x;
+                    nx[ia] += fnx; ny[ia] += fny; nz[ia] += fnz;
+                    nx[ib] += fnx; ny[ib] += fny; nz[ib] += fnz;
+                    nx[ic] += fnx; ny[ic] += fny; nz[ic] += fnz;
+                }
+            }
+            for (size_t vi = 0; vi < vcopy.size(); ++vi) {
+                if (vcopy[vi].n[3] != 0) continue;
+                const float len = std::sqrt(nx[vi] * nx[vi] + ny[vi] * ny[vi] + nz[vi] * nz[vi]);
+                if (len > 1e-6f) {
+                    vcopy[vi].n[0] = int8_t(std::clamp(std::lround((nx[vi] / len) * 127.0f), -127L, 127L));
+                    vcopy[vi].n[1] = int8_t(std::clamp(std::lround((ny[vi] / len) * 127.0f), -127L, 127L));
+                    vcopy[vi].n[2] = int8_t(std::clamp(std::lround((nz[vi] / len) * 127.0f), -127L, 127L));
+                }
+            }
+            std::memcpy(dst, vcopy.data(), vb_bytes);
+        } else {
+            std::memcpy(dst, verts.data(), vb_bytes);
+        }
         vb->unmap();
     } else {
         return false;
@@ -6679,6 +7907,16 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
     const auto textures = room ? std::span<const eod::assets::TextureDesc>(room->textures) : world->textures;
     ct.textures.resize(textures.size());
     ct.tex_additive.assign(textures.size(), 0u);
+    ct.tex_fake_shadow.assign(textures.size(), 0u);
+    ct.tex_non_caster.assign(textures.size(), 0u);
+    double grd_sum[3] = {0.0, 0.0, 0.0};
+    uint32_t grd_cnt = 0;
+    double sky_sum[3] = {0.0, 0.0, 0.0};
+    uint32_t sky_cnt = 0;
+    auto srgb8_to_lin = [](uint8_t b) -> double {
+        const double c = b / 255.0;
+        return (c <= 0.04045) ? (c / 12.92) : std::pow((c + 0.055) / 1.055, 2.4);
+    };
     uint32_t uploaded_tex = 0;
     for (size_t i = 0; i < textures.size(); ++i) {
         const auto &td = textures[i];
@@ -6687,12 +7925,53 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
             std::string low;
             low.reserve(sv.size());
             for (unsigned char c : sv) low.push_back(char(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c));
-            if (low == "light.tex" || low == "light2.tex" || low.find("flare") != std::string::npos ||
-                low.find("glow") != std::string::npos ||
-                // Light on solid black in the disc's tracks (bridge stars, lamps, lens spots): without adding, a black square.
-                low == "glare.tex" || low == "lt-1.tex" || low == "redlight.tex" || low == "ma-blit3.tex" ||
-                low == "lensf.tex" || low == "lensf2.tex") {
-                ct.tex_additive[i] = 1u;
+            const bool is_add = (low == "light.tex" || low == "light2.tex" ||
+                                 low.find("flare") != std::string::npos ||
+                                 low.find("glow") != std::string::npos ||
+                                 // Light on solid black in the disc's tracks (bridge stars, lamps, lens spots): without adding, a black square.
+                                 low == "glare.tex" || low == "lt-1.tex" || low == "redlight.tex" ||
+                                 low == "ma-blit3.tex" || low == "lensf.tex" || low == "lensf2.tex");
+            if (is_add) ct.tex_additive[i] = 1u;
+            const int32_t midx = material_of({td.index_key, td.palette_key, td.width, td.height});
+            const std::string_view surf = (midx >= 0) ? std::string_view(g_mats[(size_t)midx].surface) : std::string_view{};
+            const bool mat_fake = (surf == "fake_shadow");
+            if (mat_fake || low.find("shad") != std::string_view::npos ||
+                low.find("-sh") != std::string_view::npos || low.find("_sh") != std::string_view::npos) {
+                ct.tex_fake_shadow[i] = 1u;
+            }
+            const bool is_sky = (surf == "sky" || surf == "backdrop" ||
+                                 low.find("sky") != std::string_view::npos ||
+                                 low.find("cloud") != std::string_view::npos ||
+                                 low.find("horizon") != std::string_view::npos ||
+                                 low.find("ho-") != std::string_view::npos);
+            const bool is_non_caster = is_add || ct.tex_fake_shadow[i] || is_sky ||
+                                       surf == "water" || surf == "glass" || surf == "emissive_light" || surf == "fx" ||
+                                       low.find("water") != std::string_view::npos ||
+                                       low.find("lite") != std::string_view::npos ||
+                                       low.find("light") != std::string_view::npos ||
+                                       low.find("cone") != std::string_view::npos ||
+                                       low.find("beam") != std::string_view::npos;
+            if (is_non_caster) ct.tex_non_caster[i] = 1u;
+
+            // Accumulate real average ground bounce & sky colors for this track's Phase 1-2 GI!
+            const bool is_ground = (surf == "dirt" || surf == "grass_ground" || surf == "mud" ||
+                                    surf == "gravel" || surf == "sand" || surf == "asphalt" ||
+                                    low.find("dirt") != std::string_view::npos ||
+                                    low.find("mud") != std::string_view::npos ||
+                                    low.find("grnd") != std::string_view::npos ||
+                                    low.find("grass") != std::string_view::npos ||
+                                    low.find("track") != std::string_view::npos);
+            if (!room && is_ground) {
+                grd_sum[0] += srgb8_to_lin(td.average_rgb[0]);
+                grd_sum[1] += srgb8_to_lin(td.average_rgb[1]);
+                grd_sum[2] += srgb8_to_lin(td.average_rgb[2]);
+                ++grd_cnt;
+            }
+            if (!room && is_sky) {
+                sky_sum[0] += srgb8_to_lin(td.average_rgb[0]);
+                sky_sum[1] += srgb8_to_lin(td.average_rgb[1]);
+                sky_sum[2] += srgb8_to_lin(td.average_rgb[2]);
+                ++sky_cnt;
             }
         }
         if (!td.width || !td.height || !td.mip_levels || td.texel_offset + td.texel_bytes > texels.size())
@@ -6723,6 +8002,17 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
         ++uploaded_tex;
     }
 
+    if (grd_cnt > 0) {
+        for (int c = 0; c < 3; ++c) ct.ground_rgb[c] = float(grd_sum[c] / grd_cnt);
+    }
+    if (sky_cnt > 0) {
+        for (int c = 0; c < 3; ++c) {
+            const float v = float(sky_sum[c] / sky_cnt);
+            ct.sky_top_rgb[c] = v * 0.85f;
+            ct.sky_hor_rgb[c] = std::min(1.0f, v * 1.15f);
+        }
+        ct.has_cooked_sky = true;
+    }
     ct.vb = std::move(vb);
     ct.ib = std::move(ib);
     ct.vb_bytes = vb_bytes;
@@ -6748,6 +8038,14 @@ void draw_cooked_world(const WorldSubmission &cmd) {
     finalize();
     g_active = false;
     if (!g_r.pending.empty()) flush();
+    // In 2P/4P split-screen, if P1's shadow pass is armed when P2 starts Pass 0 world draw, resolve P1 cleanly first!
+    if (g_r.sun_view.armed && cmd.packet.pass == 0) {
+        const auto &sc_c = cmd.packet.world_surface.scissor;
+        if (sc_c[0] != g_r.sun_view.sc[0] || sc_c[1] != g_r.sun_view.sc[1] ||
+            sc_c[2] != g_r.sun_view.sc[2] || sc_c[3] != g_r.sun_view.sc[3]) {
+            finish_sun_cascades(g_r.sun_view.camera.frame, KIND_WORLD);
+        }
+    }
 
     // A dropped frame has no matching clear, vehicle or display copy.
     // Drawing either track pass here would overwrite the retained scene.
@@ -6853,6 +8151,7 @@ void draw_cooked_world(const WorldSubmission &cmd) {
 
     // Collect visible (object, MeshPart) draws for this pass (0 = opaque/cutout, 1 = blend).
     const bool blend_pass = (cmd.packet.pass != 0);
+    if (!room) ct.last_event_mask = cmd.event_mask;
     const uint32_t color_mask = (e.fpsm_mem & 0xFu) == 1u ? 7u : 15u;
     const uint32_t pipe_opaque = uint32_t(B_OPAQUE) | (1u << 4) | (1u << 6) | (1u << 7) | (color_mask << 8);
     const uint32_t pipe_blend = K_STRAIGHT_ALPHA | (1u << 4) | (0u << 6) | (1u << 7) | (color_mask << 8);
@@ -6920,6 +8219,13 @@ void draw_cooked_world(const WorldSubmission &cmd) {
                     const auto &mat = world->materials[part.material];
                     tex_idx = mat.texture;
                     if (tex_idx < ct.textures.size() && ct.textures[tex_idx]) {
+                        // Suppress legacy baked PS2 building shadow quads (-sh / _sh / fake_shadow) when real-time shadows are active!
+                        if (!room && blend_pass && !g_config.remaster_engine &&
+                            g_shadow_debug_mode.load(std::memory_order_relaxed) != 3 &&
+                            tex_idx < ct.tex_fake_shadow.size() && ct.tex_fake_shadow[tex_idx]) {
+                            ++g_r.sun_maps.suppressed_fake_shadows;
+                            continue;
+                        }
                         mode_x |= M_TME;
                         if (tex_idx < ct.tex_additive.size() && ct.tex_additive[tex_idx]) {
                             pipe_key = pipe_add;
@@ -6998,10 +8304,11 @@ void draw_cooked_world(const WorldSubmission &cmd) {
         const plume::RenderIndexBufferView ibv(ct.ib->at(0), ct.ib_bytes, plume::RenderFormat::R32_UINT);
         cl->setIndexBuffer(&ibv);
 
-        // Clean overhead + ambient world lighting (ensures ground/track faces are never pitch-black).
+        // Phase 1: Pure un-baked track albedo when decoupled GI + shadows are active; stock overhead lighting otherwise.
+        const bool gi_on = !room && decoupled_gi_active();
         const float lw[3] = {0.25f, 0.94f, 0.25f};
-        const float amb[3] = {92.0f, 92.0f, 92.0f};
-        const float dif[3] = {36.0f, 36.0f, 36.0f};
+        const float amb[3] = {gi_on ? 128.0f : 92.0f, gi_on ? 128.0f : 92.0f, gi_on ? 128.0f : 92.0f};
+        const float dif[3] = {gi_on ? 0.0f : 36.0f, gi_on ? 0.0f : 36.0f, gi_on ? 0.0f : 36.0f};
 
         uint64_t bound_pipe = ~0ull;
         plume::RenderDescriptorSet *bound_set = nullptr;
@@ -7597,6 +8904,29 @@ bool toggle_look() {
     g_config.plume_modern = false;
     g_config.remaster_engine = false;
     return false;
+}
+
+void shadow_debug_set(int mode) {
+    g_shadow_debug_mode.store(std::clamp(mode, 0, 4), std::memory_order_relaxed);
+}
+int shadow_debug_get() {
+    return g_shadow_debug_mode.load(std::memory_order_relaxed);
+}
+void shadow_sun_set(bool enabled, const float dir[3]) {
+    std::lock_guard<std::mutex> lk(g_shadow_lab_mtx);
+    g_shadow_sun_ov_enabled = enabled;
+    if (enabled && dir) {
+        const float len = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+        if (len > 1e-4f) {
+            g_shadow_sun_ov_dir[0] = dir[0] / len;
+            g_shadow_sun_ov_dir[1] = std::max(0.10f, std::fabs(dir[1] / len)); // EoD +Y-UP world: +Y points UP toward sun
+            g_shadow_sun_ov_dir[2] = dir[2] / len;
+        }
+    }
+}
+ShadowLabStats shadow_lab_stats() {
+    std::lock_guard<std::mutex> lk(g_shadow_lab_mtx);
+    return g_shadow_lab_stats;
 }
 namespace {
 void toggled(uint32_t n) {  // GS thread

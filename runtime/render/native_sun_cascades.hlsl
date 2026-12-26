@@ -70,6 +70,20 @@ struct GiShadowUBO {
 [[vk::binding(2, 0)]] Texture2D<float4> pbr_normal_tex;
 [[vk::binding(3, 0)]] Texture2D<float4> pbr_orm_tex;
 
+// Layer 7 Post-FX bindings (each pass compiled independently, set 0)
+[[vk::binding(0, 0)]] Texture2D<float4> hdr_in_tex;
+[[vk::binding(1, 0)]] Texture2D<float>  haze_depth_tex;
+[[vk::binding(2, 0)]] Texture2D<float>  haze_sky_vis_tex;
+[[vk::binding(3, 0)]] ConstantBuffer<GiShadowUBO> haze_ubo;
+
+[[vk::binding(0, 0)]] Texture2D<float4> bloom_src_tex;
+[[vk::binding(1, 0)]] SamplerState      bloom_smp;
+
+[[vk::binding(0, 0)]] Texture2D<float4> tm_hdr_tex;
+[[vk::binding(1, 0)]] Texture2D<float4> tm_bloom_tex;
+[[vk::binding(2, 0)]] SamplerState      tm_smp;
+[[vk::binding(3, 0)]] ConstantBuffer<GiShadowUBO> tm_ubo;
+
 static const float PI = 3.14159265359;
 
 // ============================================================================
@@ -914,25 +928,39 @@ MaskOut ps_sun_receiver(float4 position : SV_Position) {
 // PASS 2B: DECOUPLED GI (SKY/DIRT IBL + ROOF OCCLUSION + BENT-NORMAL MULTI-BOUNCE AO
 //          + BILATERAL SSGI) + DIRECT LIGHTS (SUN / MOTIVATED 4-TOWER POOLS / EXHAUST & BUS LIGHTS)
 // ============================================================================
+float4 non_gbuf_hdr_passthrough(float3 albedo_srgb, float daylight, bool hdr_out) {
+    if (!hdr_out) return float4(albedo_srgb, 1.0);
+    float3 lin = srgb_to_linear(albedo_srgb);
+    // Genuine night emissive fixtures/stadium bulbs/bridge lamps (never daytime clouds or diffuse white!):
+    if (daylight < 0.5) {
+        const float peak = max(albedo_srgb.r, max(albedo_srgb.g, albedo_srgb.b));
+        const float em = smoothstep(0.74, 0.96, peak);
+        lin *= (1.0 + em * 3.8);
+    }
+    return float4(lin, 1.0);
+}
+
 float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
     const int2 px = int2(position.xy);
     const int2 max_scene = int2(round(1.0 / max(sun.surface.x, 1e-6)) - 1.0,
                                 round(1.0 / max(sun.surface.y, 1e-6)) - 1.0);
     const int2 spx = clamp(px, int2(0, 0), max_scene);
     const float3 albedo_srgb = albedo_copy.Load(int3(spx, 0)).rgb;
+    const bool hdr_out = (sun.surface.z < 0.5 || sun.surface.z >= 7.5);
+    const float day_flag = gi_comp.cam_pos_day.w;
 
     const float depth_c = comp_scene_depth.Load(int3(spx, 0));
-    // Sky / Backdrop / Unlit far plane / HUD -> 100% untouched original pixels (GAP 11)!
-    if (depth_c <= 1.0e-5) return float4(albedo_srgb, 1.0);
+    // Sky / Backdrop / Unlit far plane -> untouched linear HDR (or exact sRGB in diagnostic modes)!
+    if (depth_c <= 1.0e-5) return non_gbuf_hdr_passthrough(albedo_srgb, day_flag, hdr_out);
 
     const float z_c = sun.ray_x.w / max(depth_c - sun.ray_y.w, 1e-7);
-    if (z_c < sun.transition.z * 0.99) return float4(albedo_srgb, 1.0);
+    if (z_c < sun.transition.z * 0.99) return non_gbuf_hdr_passthrough(albedo_srgb, day_flag, hdr_out);
 
     const float4 gb_n = gbuf_normal.Load(int3(spx, 0));
     const float  gb_d = gbuf_depth.Load(int3(spx, 0));
-    // Un-captured Sky / Emissive / Water / Glass / Light Cones / HUD -> 100% untouched!
+    // Un-captured Sky / Emissive / Water / Glass / Light Cones -> linear HDR passthrough!
     // G-Buffer shares exact camera & clip matrices with the main scene (Heuristic #8 removed).
-    if (abs(gb_n.w) < 0.1 || gb_d <= 1e-5) return float4(albedo_srgb, 1.0);
+    if (abs(gb_n.w) < 0.1 || gb_d <= 1e-5) return non_gbuf_hdr_passthrough(albedo_srgb, day_flag, hdr_out);
 
     const float2 ndc_xy = position.xy * sun.surface.xy * 2.0 - 1.0;
     const float3 ray = float3(ndc_xy, 1.0);
@@ -1037,22 +1065,85 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
     const float metallic   = saturate(raw_orm.b);
     const float clearcoat  = saturate(raw_orm.a);
 
-    // 5K-Crisp Near-to-Mid World-Space Micro-Detail Normal & Roughness Overlay (<52m, terrain/matte props only!)
-    // Strictly gated OFF on car_paint, chrome, and decals (clearcoat < 0.05 && metallic < 0.10 && rough_base >= 0.72).
+    // 5K-Crisp Near-to-Mid World-Space Dual-Octave Micro-Detail + 8-Step POM on PASS_TRACK Ground!
+    // Strictly gated to PASS_TRACK prelit surfaces (gb_n.w > 0.05) and OFF on vehicles, chrome, clearcoat, decals.
     const bool is_horiz = (abs(N.y) >= 0.45);
-    const float2 det_uv = is_horiz ? (world_pos.xz * 0.46) : (float2(world_pos.x + world_pos.z, world_pos.y) * 0.55);
-    const float4 det_s = micro_detail_tex.Sample(micro_detail_smp, det_uv);
-    const float det_fade = (1.0 - smoothstep(20.0, 52.0, z_c)) * smoothstep(0.68, 0.80, rough_base) *
+    const float2 uv_macro = is_horiz ? (world_pos.xz * 1.15) : (float2(world_pos.x + world_pos.z, world_pos.y) * 0.85);
+    const float2 duv_mx = ddx(uv_macro);
+    const float2 duv_my = ddy(uv_macro);
+    const float2 uv_fine_base = float2(uv_macro.x * 2.6 - uv_macro.y * 1.5, uv_macro.x * 1.5 + uv_macro.y * 2.6);
+    const float2 duv_fx = ddx(uv_fine_base);
+    const float2 duv_fy = ddy(uv_fine_base);
+    const float det_fade = (1.0 - smoothstep(22.0, 56.0, z_c)) * smoothstep(0.68, 0.80, rough_base) *
                            (1.0 - step(0.10, metallic)) * (1.0 - step(0.05, clearcoat)) * step(0.05, gb_n.w);
+    float pom_self_shadow = 1.0;
     if (det_fade > 0.005) {
-        const float2 dn_xy = (det_s.rg * 2.0 - 1.0) * ((is_horiz ? 0.32 : 0.24) * det_fade);
+        float2 uv_eval = uv_macro;
+        float h_cur = 0.5;
+        const float pom_fade = is_horiz ? ((1.0 - smoothstep(14.0, 34.0, z_c)) * det_fade) : 0.0;
+
+        // 8-Step World-Space Parallax Occlusion Mapping (POM) on horizontal PASS_TRACK dirt/grass (<34m)
+        if (pom_fade > 0.02) {
+            const float2 view_xz = float2(-V.x, -V.z) / max(abs(V.y), 0.30);
+            const float2 p_delta = clamp(view_xz, float2(-2.2, -2.2), float2(2.2, 2.2)) * (0.042 * pom_fade);
+            const float layer_step = 1.0 / 8.0;
+            const float2 uv_step = p_delta * layer_step;
+            float layer_d = 0.0;
+            float2 cur_uv = uv_macro;
+            float prev_h = 1.0;
+            float cur_h = saturate((micro_detail_tex.SampleGrad(micro_detail_smp, cur_uv, duv_mx, duv_my).a - 0.80) * 5.0);
+            [unroll]
+            for (int step_i = 0; step_i < 8; ++step_i) {
+                if (layer_d >= cur_h) break;
+                prev_h = cur_h;
+                cur_uv -= uv_step;
+                layer_d += layer_step;
+                cur_h = saturate((micro_detail_tex.SampleGrad(micro_detail_smp, cur_uv, duv_mx, duv_my).a - 0.80) * 5.0);
+            }
+            const float2 prev_uv = cur_uv + uv_step;
+            const float after_d = cur_h - layer_d;
+            const float before_d = prev_h - (layer_d - layer_step);
+            const float wt = saturate(after_d / min(after_d - before_d, -1e-4));
+            uv_eval = lerp(cur_uv, prev_uv, wt);
+            h_cur = saturate(lerp(cur_h, prev_h, wt));
+
+            // 1-tap POM micro self-shadow toward dominant light (makes pebbles, clods & ruts pop in 3D!)
+            const float3 L_pom = (gi_comp.cam_pos_day.w > 0.5)
+                                     ? normalize(gi_comp.sun_dir_int.xyz)
+                                     : normalize(float3(0.35, 0.72, -0.45));
+            const float2 l_off = L_pom.xz / max(abs(L_pom.y), 0.35) * (0.022 * pom_fade);
+            const float h_lit = saturate((micro_detail_tex.SampleGrad(micro_detail_smp, uv_eval + l_off, duv_mx, duv_my).a - 0.80) * 5.0);
+            pom_self_shadow = lerp(1.0, saturate(1.0 - max(0.0, h_lit - h_cur) * 1.85), pom_fade);
+        }
+
+        const float4 det_m = micro_detail_tex.SampleGrad(micro_detail_smp, uv_eval, duv_mx, duv_my);
+        if (pom_fade <= 0.02) h_cur = saturate((det_m.a - 0.80) * 5.0);
+
+        // Second high-frequency rotated grain octave (~3.0 tiles/m) so foreground dirt & grass stay crisp up close
+        const float2 uv_fine = float2(uv_eval.x * 2.6 - uv_eval.y * 1.5, uv_eval.x * 1.5 + uv_eval.y * 2.6);
+        const float fine_fade = (1.0 - smoothstep(10.0, 24.0, z_c)) * det_fade;
+        const float4 det_f = micro_detail_tex.SampleGrad(micro_detail_smp, uv_fine, duv_fx, duv_fy);
+
+        const float2 dn_macro = (det_m.rg * 2.0 - 1.0) * ((is_horiz ? 0.54 : 0.32) * det_fade);
+        const float2 dn_fine  = (det_f.rg * 2.0 - 1.0) * ((is_horiz ? 0.32 : 0.18) * fine_fade);
+        const float2 dn_xy = dn_macro + dn_fine;
         const float3 up_ref = is_horiz ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
         const float3 t_det = normalize(cross(up_ref, N));
         const float3 b_det = cross(N, t_det);
         N = normalize(N + t_det * dn_xy.x + b_det * dn_xy.y);
         if (dot(N, V) < 0.0) N = normalize(N - V * (dot(N, V) - 0.02));
-        rough_base = clamp(rough_base + (det_s.b - 0.5) * 0.14 * det_fade, 0.78, 0.98);
-        micro_ao = clamp(micro_ao * lerp(1.0, clamp(det_s.a, 0.78, 1.0), det_fade), 0.35, 1.0);
+
+        // Packed clay ruts & clod crests vary down to ~0.58-0.70 roughness so raking stadium poles & sun
+        // catch realistic grazing sheen, while loose dusty troughs stay matte (0.85-0.96)!
+        if (is_horiz) {
+            const float crest = saturate(h_cur * 0.65 + (1.0 - det_m.b) * 0.35);
+            const float target_r = lerp(0.95, 0.58, smoothstep(0.28, 0.82, crest));
+            rough_base = clamp(lerp(rough_base, target_r, 0.72 * det_fade) + (det_f.b - 0.5) * 0.08 * fine_fade, 0.56, 0.98);
+        } else {
+            rough_base = clamp(rough_base + (det_m.b - 0.5) * 0.16 * det_fade, 0.74, 0.98);
+        }
+        const float crevice_ao = lerp(0.70, 1.0, h_cur);
+        micro_ao = clamp(micro_ao * lerp(1.0, crevice_ao, det_fade) * pom_self_shadow, 0.35, 1.0);
     }
 
     // Debug Mode 4: Final World-Space Normals Audit (includes OpenGL +Y normal map + 1K micro-detail!)
@@ -1202,8 +1293,10 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
             eval_filament_direct(N, V, L_tw, NoV, ndl_tw, diffuse_col, F0, alpha, coat_alpha,
                                  clearcoat, energy_comp, ld, ls);
             direct_diff += ld * tw_rad;
-            // Suppress direct specular on very rough unlit/grazing night dirt so pools stay velvety matte!
-            const float rough_tw_spec = lerp(1.0, 0.30, smoothstep(0.75, 0.92, roughness));
+            // True HDR stadium-pole specular roll-off: crisp rolling highlights on chrome bumpers & clearcoat paint
+            // while rough matte track dirt stays velvety non-shiny!
+            const float spec_boost = lerp(lerp(1.0, 1.45, clearcoat), 2.65, metallic);
+            const float rough_tw_spec = lerp(spec_boost, 0.24, smoothstep(0.72, 0.90, roughness));
             direct_spec += ls * tw_rad * rough_tw_spec;
         }
     } else {
@@ -1254,14 +1347,287 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
         return float4(soft_hdr_to_srgb((indirect_spec + direct_spec) * gi_comp.sun_col_exp.w), 1.0);
     }
 
-    const float3 final_lin = (indirect_diff + indirect_spec + direct_diff + direct_spec) * gi_comp.sun_col_exp.w;
-    const float3 final_srgb = soft_hdr_to_srgb(final_lin);
-    // Debug Mode 8 (dbg_pbr_missing): tint every 3D draw hitting PBR fallback bright magenta!
-    if (sun.surface.z >= 7.5 && sun.surface.z < 8.5) {
+    // Layer 7 Contract Rule 1: Output TRUE UNCLAMPED LINEAR HDR RADIANCE into R16G16B16A16_FLOAT!
+    const float3 final_lin = max((indirect_diff + indirect_spec + direct_diff + direct_spec) * gi_comp.sun_col_exp.w, 0.0);
+    // Debug Mode 10 (dbg_pbr_missing): tint every 3D draw hitting PBR fallback bright magenta!
+    if (sun.surface.z >= 9.5 && sun.surface.z < 10.5) {
+        const float3 dbg_srgb = soft_hdr_to_srgb(final_lin);
         if (is_pbr_fallback_dbg) {
-            return float4(lerp(final_srgb, float3(1.0, 0.0, 0.85), 0.72), 1.0);
+            return float4(lerp(dbg_srgb, float3(1.0, 0.0, 0.85), 0.72), 1.0);
         }
-        return float4(lerp(final_srgb, float3(0.05, 0.95, 0.35), 0.14), 1.0);
+        return float4(lerp(dbg_srgb, float3(0.05, 0.95, 0.35), 0.14), 1.0);
     }
-    return float4(final_srgb, 1.0);
+    return float4(final_lin, 1.0);
+}
+
+// ============================================================================
+// LAYER 7 PASS 3A: TRUE 3D DEPTH-BASED AERIAL PERSPECTIVE + NIGHT STADIUM HAZE
+// Strictly reads linearized 3D depth buffer (exponential distance + height falloff,
+// gated by top-down sky_vis indoors). Zero 2D screen-space gradients!
+// ============================================================================
+float sample_haze_sky_vis(float3 world_pos) {
+    if (haze_ubo.sky_vis_meta.y < 0.5) return 1.0;
+    const float2 uv = (world_pos.xz - haze_ubo.sky_vis_box.xy) * haze_ubo.sky_vis_meta.x + 0.5;
+    if (any(uv < 0.01) || any(uv > 0.99)) return 1.0;
+    const float res = haze_ubo.sky_vis_meta.z;
+    const int max_t = int(res) - 1;
+    const int2 tp = clamp(int2(floor(uv * res)), int2(0, 0), int2(max_t, max_t));
+    const float d = haze_sky_vis_tex.Load(int3(tp, 0));
+    if (d >= 0.999) return 1.0;
+    const float roof_y = haze_ubo.sky_vis_box.z - d / max(haze_ubo.sky_vis_box.w, 1e-6);
+    const float above = roof_y - world_pos.y;
+    const float occ = smoothstep(0.65, 2.2, above) * (1.0 - smoothstep(26.0, 38.0, above));
+    return lerp(1.0, 0.14, occ);
+}
+
+float4 ps_hdr_haze(float4 position : SV_Position) : SV_Target0 {
+    const int2 px = int2(position.xy);
+    const int2 max_scene = int2(round(1.0 / max(sun.surface.x, 1e-6)) - 1.0,
+                                round(1.0 / max(sun.surface.y, 1e-6)) - 1.0);
+    const int2 spx = clamp(px, int2(0, 0), max_scene);
+    const float4 hdr_in = hdr_in_tex.Load(int3(spx, 0));
+
+    // Diagnostic modes 1, 2, 4, 5, 6, 7, 10 pass straight through untouched.
+    const bool is_haze_debug = (sun.surface.z >= 8.5 && sun.surface.z < 9.5);
+    if ((sun.surface.z >= 0.5 && sun.surface.z < 7.5) || sun.surface.z >= 9.5) return hdr_in;
+
+    const float depth_c = haze_depth_tex.Load(int3(spx, 0));
+    if (depth_c <= 1.0e-5) {
+        return is_haze_debug ? float4(0.0, 0.0, 1.0, 1.0) : hdr_in;
+    }
+
+    const float z_c = sun.ray_x.w / max(depth_c - sun.ray_y.w, 1e-7);
+    if (z_c < sun.transition.z * 0.99) {
+        return is_haze_debug ? float4(0.0, 0.0, 0.0, 1.0) : hdr_in;
+    }
+
+    const float2 ndc_xy = position.xy * sun.surface.xy * 2.0 - 1.0;
+    const float3 ray = float3(ndc_xy, 1.0);
+    const float3 rel_world = z_c * float3(dot(haze_ubo.world_ray_x.xyz, ray),
+                                          dot(haze_ubo.world_ray_y.xyz, ray),
+                                          dot(haze_ubo.world_ray_z.xyz, ray));
+    const float dist = length(rel_world);
+    const float3 V_dir = rel_world / max(dist, 1e-4);
+    const float3 cam_pos = haze_ubo.cam_pos_day.xyz;
+    const float3 world_pos = cam_pos + rel_world;
+
+    // Indoor roof sky-visibility gate (Welch covered bridge / barns stay clear!)
+    const float sky_vis = sample_haze_sky_vis(world_pos);
+    const float base_y = cam_pos.y - 2.2;
+    const float avg_h = max(0.0, 0.5 * (cam_pos.y + world_pos.y) - base_y);
+    const float height_att = exp(-avg_h * 0.042);
+
+    const float daylight = haze_ubo.cam_pos_day.w;
+    const float overcast_t = haze_ubo.extra.z;
+    float3 out_hdr = hdr_in.rgb;
+    float haze_t = 0.0;
+
+    if (daylight > 0.5) {
+        const float start_d = 18.0;
+        const float density = lerp(0.0030, 0.0048, overcast_t);
+        const float tau = max(0.0, dist - start_d) * density * height_att;
+        haze_t = (1.0 - exp(-tau)) * lerp(0.42, 0.58, overcast_t) * lerp(0.08, 1.0, sky_vis);
+        const float3 L_sun = normalize(haze_ubo.sun_dir_int.xyz);
+        const float mie = pow(saturate(dot(V_dir, L_sun)), 7.0) * (1.0 - overcast_t * 0.75);
+        const float3 haze_col = lerp(haze_ubo.sky_hor_fog.rgb * 0.88,
+                                     haze_ubo.sun_col_exp.rgb * 1.05, mie * 0.45);
+        out_hdr = lerp(out_hdr, haze_col, haze_t);
+    } else {
+        // Subtle humid midnight stadium aerial perspective (preserves deep night blacks!)
+        const float start_d = 22.0;
+        const float tau = max(0.0, dist - start_d) * 0.0026 * height_att;
+        haze_t = (1.0 - exp(-tau)) * 0.22 * lerp(0.10, 1.0, sky_vis);
+        const float3 night_air = haze_ubo.sky_hor_fog.rgb * 0.12;
+        out_hdr = lerp(out_hdr, night_air, haze_t);
+
+        // Analytical volumetric air-scatter halos connecting the 4 real FlareSource stadium towers to the track!
+        const int n_towers = int(round(haze_ubo.sky_hor_fog.w));
+        if (n_towers >= 2) {
+            float3 pole_haze = float3(0.0, 0.0, 0.0);
+            [unroll]
+            for (int ti = 0; ti < 4; ++ti) {
+                if (ti >= n_towers) break;
+                const float3 tw_pos = haze_ubo.towers[ti].pos_r.xyz;
+                const float3 to_tw = tw_pos - cam_pos;
+                const float t_cl = clamp(dot(to_tw, V_dir), 0.0, min(dist, 145.0));
+                const float3 p_cl = cam_pos + V_dir * t_cl;
+                const float d2_perp = dot(p_cl - tw_pos, p_cl - tw_pos);
+                const float below_lamp = 0.35 + 0.65 * saturate((tw_pos.y - p_cl.y) / 14.0);
+                const float ray_seg = smoothstep(0.0, 14.0, dist);
+                const float scatter = (1.0 / (1.0 + d2_perp * 0.016)) * below_lamp * ray_seg * sky_vis;
+                pole_haze += haze_ubo.towers[ti].col_i.rgb * scatter * 0.036;
+            }
+            out_hdr += pole_haze;
+        }
+    }
+
+    if (is_haze_debug) {
+        return float4(haze_t, sky_vis, saturate(dist / 220.0), 1.0);
+    }
+    return float4(max(out_hdr, 0.0), hdr_in.a);
+}
+
+// ============================================================================
+// LAYER 7 PASS 3B: 5-MIP KARIS-AVERAGED HDR BLOOM PYRAMID (THRESHOLD STRICTLY > 1.0)
+// Jimenez 2014 13-tap Downsample + Brian Karis 2013 Luma-Weighting on Mip 0 (0 firefly strobing!)
+// + Jimenez 9-tap 3x3 Tent Progressive Additive Upsample.
+// ============================================================================
+float3 bloom_prefilter_hdr(float3 c, float threshold, float knee) {
+    // Clamp extreme Inf/NaN spikes and strictly reject ALL SDR diffuse white (max_c <= threshold - knee = 1.00)!
+    c = clamp(c, float3(0.0, 0.0, 0.0), float3(24.0, 24.0, 24.0));
+    const float br = max(c.r, max(c.g, c.b));
+    const float soft = clamp(br - threshold + knee, 0.0, 2.0 * knee);
+    const float soft_q = (soft * soft) / max(4.0 * knee, 1e-4);
+    const float contrib = max(soft_q, br - threshold) / max(br, 1e-4);
+    return c * max(contrib, 0.0);
+}
+
+float karis_weight(float3 c) {
+    const float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
+    return 1.0 / (1.0 + luma);
+}
+
+float4 ps_bloom_downsample(float4 position : SV_Position) : SV_Target0 {
+    // sun.surface.xy = inv_src_size, sun.transition.zw = inv_dst_size
+    // sun.surface.z  = mip_level (0 = prefilter + Karis, >=1 = standard Jimenez 13-tap)
+    // sun.surface.w  = threshold (1.25), sun.transition.x = knee (0.25) -> threshold - knee == 1.00 EXACT!
+    const float2 uv = position.xy * sun.transition.zw;
+    const float2 texel = sun.surface.xy;
+    const float x = texel.x, y = texel.y;
+
+    float3 a = bloom_src_tex.SampleLevel(bloom_smp, uv + float2(-2*x,  2*y), 0).rgb;
+    float3 b = bloom_src_tex.SampleLevel(bloom_smp, uv + float2( 0,    2*y), 0).rgb;
+    float3 c = bloom_src_tex.SampleLevel(bloom_smp, uv + float2( 2*x,  2*y), 0).rgb;
+    float3 d = bloom_src_tex.SampleLevel(bloom_smp, uv + float2(-2*x,  0  ), 0).rgb;
+    float3 e = bloom_src_tex.SampleLevel(bloom_smp, uv + float2( 0,    0  ), 0).rgb;
+    float3 f = bloom_src_tex.SampleLevel(bloom_smp, uv + float2( 2*x,  0  ), 0).rgb;
+    float3 g = bloom_src_tex.SampleLevel(bloom_smp, uv + float2(-2*x, -2*y), 0).rgb;
+    float3 h = bloom_src_tex.SampleLevel(bloom_smp, uv + float2( 0,   -2*y), 0).rgb;
+    float3 i = bloom_src_tex.SampleLevel(bloom_smp, uv + float2( 2*x, -2*y), 0).rgb;
+    float3 j = bloom_src_tex.SampleLevel(bloom_smp, uv + float2(-x,    y  ), 0).rgb;
+    float3 k = bloom_src_tex.SampleLevel(bloom_smp, uv + float2( x,    y  ), 0).rgb;
+    float3 l = bloom_src_tex.SampleLevel(bloom_smp, uv + float2(-x,   -y  ), 0).rgb;
+    float3 m = bloom_src_tex.SampleLevel(bloom_smp, uv + float2( x,   -y  ), 0).rgb;
+
+    if (sun.surface.z < 0.5) {
+        const float thr = sun.surface.w;
+        const float kn  = sun.transition.x;
+        a = bloom_prefilter_hdr(a, thr, kn); b = bloom_prefilter_hdr(b, thr, kn); c = bloom_prefilter_hdr(c, thr, kn);
+        d = bloom_prefilter_hdr(d, thr, kn); e = bloom_prefilter_hdr(e, thr, kn); f = bloom_prefilter_hdr(f, thr, kn);
+        g = bloom_prefilter_hdr(g, thr, kn); h = bloom_prefilter_hdr(h, thr, kn); i = bloom_prefilter_hdr(i, thr, kn);
+        j = bloom_prefilter_hdr(j, thr, kn); k = bloom_prefilter_hdr(k, thr, kn); l = bloom_prefilter_hdr(l, thr, kn);
+        m = bloom_prefilter_hdr(m, thr, kn);
+
+        // Brian Karis 5-group luma-weighted average prevents single-pixel specular fireflies from strobing!
+        const float3 g0 = (a + b + d + e) * 0.25;
+        const float3 g1 = (b + c + e + f) * 0.25;
+        const float3 g2 = (d + e + g + h) * 0.25;
+        const float3 g3 = (e + f + h + i) * 0.25;
+        const float3 g4 = (j + k + l + m) * 0.25;
+        const float w0 = karis_weight(g0) * 0.125;
+        const float w1 = karis_weight(g1) * 0.125;
+        const float w2 = karis_weight(g2) * 0.125;
+        const float w3 = karis_weight(g3) * 0.125;
+        const float w4 = karis_weight(g4) * 0.500;
+        const float wsum = max(w0 + w1 + w2 + w3 + w4, 1e-5);
+        return float4((g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / wsum, 1.0);
+    }
+
+    float3 out_c = e * 0.125;
+    out_c += (a + c + g + i) * 0.03125;
+    out_c += (b + d + f + h) * 0.0625;
+    out_c += (j + k + l + m) * 0.125;
+    return float4(max(out_c, 0.0), 1.0);
+}
+
+float4 ps_bloom_upsample(float4 position : SV_Position) : SV_Target0 {
+    // Jimenez 9-tap 3x3 tent filter, hardware-blended ADD (ONE + ONE) into destination mip!
+    const float2 uv = position.xy * sun.transition.zw;
+    const float2 r = sun.surface.xy * sun.transition.y;
+    const float x = r.x, y = r.y;
+
+    float3 s = bloom_src_tex.SampleLevel(bloom_smp, uv + float2(-x,  y), 0).rgb * 1.0;
+    s       += bloom_src_tex.SampleLevel(bloom_smp, uv + float2( 0,  y), 0).rgb * 2.0;
+    s       += bloom_src_tex.SampleLevel(bloom_smp, uv + float2( x,  y), 0).rgb * 1.0;
+    s       += bloom_src_tex.SampleLevel(bloom_smp, uv + float2(-x,  0), 0).rgb * 2.0;
+    s       += bloom_src_tex.SampleLevel(bloom_smp, uv + float2( 0,  0), 0).rgb * 4.0;
+    s       += bloom_src_tex.SampleLevel(bloom_smp, uv + float2( x,  0), 0).rgb * 2.0;
+    s       += bloom_src_tex.SampleLevel(bloom_smp, uv + float2(-x, -y), 0).rgb * 1.0;
+    s       += bloom_src_tex.SampleLevel(bloom_smp, uv + float2( 0, -y), 0).rgb * 2.0;
+    s       += bloom_src_tex.SampleLevel(bloom_smp, uv + float2( x, -y), 0).rgb * 1.0;
+    return float4(max(s * (1.0 / 16.0), 0.0), 1.0);
+}
+
+// ============================================================================
+// LAYER 7 PASS 3C: LINEAR AgX FILMIC TONEMAPPER + EXACT IEC sRGB ENCODE
+// Troy Sobotka's AgX (Inset Matrix -> Log2 -> 6th-order sigmoid -> Outset -> Punchy Look).
+// Smoothly rolls bright HDR stadium lights & chrome speculars toward luminous white with zero hue twist!
+// ============================================================================
+float3 agx_default_contrast_approx(float3 x) {
+    const float3 x2 = x * x;
+    const float3 x4 = x2 * x2;
+    return + 15.5     * x4 * x2
+           - 40.14    * x4 * x
+           + 31.96    * x4
+           - 6.868    * x2 * x
+           + 0.4298   * x2
+           + 0.1191   * x
+           - 0.00232;
+}
+
+float3 agx_filmic_tonemap_linear(float3 val) {
+    static const float3x3 agx_inset = float3x3(
+        0.842479062253094, 0.0784335999999992, 0.0792237451477643,
+        0.0423282422610123, 0.878468636469772, 0.0791661274605434,
+        0.0423756549057051, 0.0784336,          0.879142973793104
+    );
+    static const float3x3 agx_outset = float3x3(
+         1.19687900512017,   -0.0980208811401368, -0.0990297440797205,
+        -0.0528968517574562,  1.15190312990417,   -0.0989611768448433,
+        -0.0529716355144438, -0.0980434501171241,  1.15107367264116
+    );
+    const float min_ev = -12.47393;
+    const float max_ev =  4.026069;
+
+    val = mul(agx_inset, max(val, 1e-6));
+    val = clamp(log2(max(val, 1e-6)), min_ev, max_ev);
+    val = (val - min_ev) / (max_ev - min_ev);
+    val = agx_default_contrast_approx(val);
+    val = saturate(mul(agx_outset, val));
+
+    // AgX returns sRGB-like display values; linearize, apply clean punchy filmic look, return linear [0..1]
+    val = pow(max(val, 0.0), 2.2);
+    const float luma = dot(val, float3(0.2126, 0.7152, 0.0722));
+    val = max(lerp(float3(luma, luma, luma), val, 1.07), 0.0);
+    return saturate(val);
+}
+
+float4 ps_hdr_tonemap(float4 position : SV_Position) : SV_Target0 {
+    const int2 px = int2(position.xy);
+    const int2 max_scene = int2(round(1.0 / max(sun.surface.x, 1e-6)) - 1.0,
+                                round(1.0 / max(sun.surface.y, 1e-6)) - 1.0);
+    const int2 spx = clamp(px, int2(0, 0), max_scene);
+    const float4 hdr_s = tm_hdr_tex.Load(int3(spx, 0));
+
+    // Pass diagnostic modes (1, 2, 4, 5, 6, 7, 9, 10) directly without bloom/tonemap distortion!
+    if ((sun.surface.z >= 0.5 && sun.surface.z < 7.5) || sun.surface.z >= 8.5) {
+        return float4(saturate(hdr_s.rgb), 1.0);
+    }
+
+    const float2 uv = position.xy * sun.surface.xy;
+    const float3 bloom = tm_bloom_tex.SampleLevel(tm_smp, uv, 0.0).rgb;
+
+    // Debug Mode 8: HDR Bloom & Excess Energy (> 1.0) Audit View!
+    if (sun.surface.z >= 7.5 && sun.surface.z < 8.5) {
+        const float peak = max(hdr_s.r, max(hdr_s.g, hdr_s.b));
+        const float3 exceed = (peak > 1.001) ? float3(1.0, 0.15, 0.85) * saturate((peak - 1.0) * 0.75) : float3(0.0, 0.0, 0.0);
+        return float4(linear_to_srgb(saturate(bloom * 1.45 + exceed * 0.45)), 1.0);
+    }
+
+    const float daylight = tm_ubo.cam_pos_day.w;
+    const float bloom_str = (daylight > 0.5) ? 0.055 : 0.120;
+    const float exposure  = (daylight > 0.5) ? 1.24  : 1.18;
+    const float3 hdr_col = max((hdr_s.rgb + bloom * bloom_str) * exposure, 0.0);
+    const float3 tonemapped_lin = agx_filmic_tonemap_linear(hdr_col);
+    return float4(linear_to_srgb(tonemapped_lin), 1.0);
 }

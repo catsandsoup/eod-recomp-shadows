@@ -29,19 +29,26 @@ plume::RenderDescriptorSetDesc scene_input_desc() {
     return plume::RenderDescriptorSetDesc(ranges, 4);
 }
 
-bool PipelineCache::initialize(plume::RenderDevice &dev, plume::RenderFormat format) {
-    if (device_) return device_ == &dev && format_ == format;
+bool PipelineCache::initialize(plume::RenderDevice &dev, plume::RenderFormat format, bool hdr_fx_mode) {
+    if (device_) return device_ == &dev && format_ == format && hdr_fx_mode_ == hdr_fx_mode;
     const plume::RenderDescriptorSetDesc sets[] = {texture_desc(), environment_desc(), scene_input_desc()};
     const plume::RenderPushConstantRange push(0, 0, 0, sizeof(PushConstants),
         plume::RenderShaderStageFlag::VERTEX | plume::RenderShaderStageFlag::PIXEL);
     layout_ = dev.createPipelineLayout(plume::RenderPipelineLayoutDesc(&push, 1, sets, 3, false, true));
     vs_ = dev.createShader(k_native_vs_main, sizeof k_native_vs_main, "vs_main", plume::RenderShaderFormat::SPIRV);
     ps_ = dev.createShader(k_native_ps_main, sizeof k_native_ps_main, "ps_main", plume::RenderShaderFormat::SPIRV);
-    vs_modern_ = dev.createShader(k_native_vs_modern, sizeof k_native_vs_modern, "vs_modern", plume::RenderShaderFormat::SPIRV);
-    ps_modern_ = dev.createShader(k_native_ps_modern, sizeof k_native_ps_modern, "ps_modern", plume::RenderShaderFormat::SPIRV);
-    if (!layout_ || !vs_ || !ps_ || !vs_modern_ || !ps_modern_) return false;
+    if (hdr_fx_mode) {
+        ps_hdr_fx_ = dev.createShader(k_native_ps_hdr_fx, sizeof k_native_ps_hdr_fx, "ps_hdr_fx", plume::RenderShaderFormat::SPIRV);
+        if (!ps_hdr_fx_) return false;
+    } else {
+        vs_modern_ = dev.createShader(k_native_vs_modern, sizeof k_native_vs_modern, "vs_modern", plume::RenderShaderFormat::SPIRV);
+        ps_modern_ = dev.createShader(k_native_ps_modern, sizeof k_native_ps_modern, "ps_modern", plume::RenderShaderFormat::SPIRV);
+        if (!vs_modern_ || !ps_modern_) return false;
+    }
+    if (!layout_ || !vs_ || !ps_) return false;
     device_ = &dev;
     format_ = format;
+    hdr_fx_mode_ = hdr_fx_mode;
     dynamic_depth_bias_ = dev.getCapabilities().dynamicDepthBias;
     return true;
 }
@@ -50,15 +57,54 @@ bool PipelineCache::initialize(plume::RenderDevice &dev, plume::RenderFormat for
 // (P5); a projected-shadow pipeline (B_SHADOW) has no Modern twin
 plume::RenderPipeline *PipelineCache::pipeline(uint32_t key) {
     if (!device_) return nullptr;
+    if (hdr_fx_mode_) key &= ~(K_MODERN | K_SCENE_INPUTS | K_BOOTSTRAP_QUAD | K_VFX_BILLBOARD);
     auto it = pipelines_.find(key);
     if (it != pipelines_.end() && it->second) return it->second.get();
-    if (key & K_SCENE_INPUTS) {
-        pipeline(key & ~K_SCENE_INPUTS);
-        return make_pipeline(key);
+    if (!hdr_fx_mode_) {
+        if (key & K_SCENE_INPUTS) {
+            pipeline(key & ~K_SCENE_INPUTS);
+            return make_pipeline(key);
+        }
+        if ((key & 15) != B_SHADOW && !(key & (K_BOOTSTRAP_QUAD | K_VFX_BILLBOARD)) && !prewarming_)
+            make_pipeline((key ^ K_MODERN) & ~K_STATIC_QUEUE);
     }
-    if ((key & 15) != B_SHADOW && !(key & (K_BOOTSTRAP_QUAD | K_VFX_BILLBOARD)) && !prewarming_)
-        make_pipeline((key ^ K_MODERN) & ~K_STATIC_QUEUE);
     return make_pipeline(key);
+}
+
+uint32_t PipelineCache::prewarm_hdr_fx_pipelines() {
+    if (!device_ || !hdr_fx_mode_) return 0;
+    prewarming_ = true;
+    const size_t before = pipelines_.size();
+    constexpr uint32_t kBlends[] = {B_OPAQUE, B_MIX, B_ADD, B_REVSUB, B_SCALE, B_DST_ADD};
+    constexpr uint32_t kMasks[] = {0xFu, 0x7u};
+    for (uint32_t blend : kBlends) {
+        for (uint32_t mask : kMasks) {
+            make_pipeline(blend | (1u << 4) | (0u << 6) | (1u << 7) | (mask << 8));
+            make_pipeline(blend | (1u << 4) | (1u << 6) | (1u << 7) | (mask << 8));
+            make_pipeline(blend | (0u << 4) | (0u << 6) | (1u << 7) | (mask << 8));
+            make_pipeline(blend | (mask << 8));
+        }
+    }
+    constexpr uint32_t kGenBlends[] = {
+        K_GENERIC | (1u << 16),
+        K_GENERIC | (2u << 16) | (3u << 18),
+        K_GENERIC | (2u << 16) | (1u << 18),
+        K_GENERIC | (2u << 16) | (1u << 18) | (2u << 20),
+        K_GENERIC | (1u << 16) | (1u << 18),
+    };
+    for (uint32_t gen : kGenBlends) {
+        for (uint32_t mask : kMasks) {
+            make_pipeline(gen | (1u << 4) | (0u << 6) | (1u << 7) | (mask << 8));
+            make_pipeline(gen | (1u << 4) | (1u << 6) | (1u << 7) | (mask << 8));
+            make_pipeline(gen | (2u << 4) | (0u << 6) | (1u << 7) | (mask << 8));
+            make_pipeline(gen | (0u << 4) | (0u << 6) | (1u << 7) | (mask << 8));
+            make_pipeline(gen | (mask << 8));
+        }
+    }
+    prewarming_ = false;
+    const uint32_t added = static_cast<uint32_t>(pipelines_.size() - before);
+    prewarmed_count_ += added;
+    return added;
 }
 
 uint32_t PipelineCache::prewarm_classic_pipelines(bool with_modern_twin) {
@@ -154,8 +200,8 @@ plume::RenderPipeline *PipelineCache::make_pipeline(uint32_t key) {
     }
     plume::RenderGraphicsPipelineDesc d;
     d.pipelineLayout = layout_.get();
-    d.vertexShader = static_queue ? vs_static_queue_.get() : (key & K_MODERN) ? vs_modern_.get() : vs_.get();
-    d.pixelShader = (key & K_MODERN) ? ps_modern_.get() : ps_.get();
+    d.vertexShader = static_queue ? vs_static_queue_.get() : (!hdr_fx_mode_ && (key & K_MODERN)) ? vs_modern_.get() : vs_.get();
+    d.pixelShader = hdr_fx_mode_ ? ps_hdr_fx_.get() : (key & K_MODERN) ? ps_modern_.get() : ps_.get();
     if (key & K_SCENE_INPUTS) {
         if (!ps_modern_scene_) {
             ps_modern_scene_ = device_->createShader(k_native_ps_modern_scene, sizeof k_native_ps_modern_scene,
@@ -211,6 +257,12 @@ plume::RenderPipeline *PipelineCache::make_pipeline(uint32_t key) {
                           : zfunc == 2 ? plume::RenderComparisonFunction::GREATER
                                        : plume::RenderComparisonFunction::NEVER;
         d.dynamicDepthBiasEnabled = dynamic_depth_bias_;
+    } else if (hdr_fx_mode_) {
+        // hdr_fx_fb always attaches surface.depth (D32_FLOAT); 2D PASS_FLARE quads keep depth test disabled
+        // while staying 100% Vulkan render-pass compatible with hdr_fx_fb!
+        d.depthTargetFormat = plume::RenderFormat::D32_FLOAT;
+        d.depthEnabled = false;
+        d.depthWriteEnabled = false;
     }
     using B = plume::RenderBlend;
     using O = plume::RenderBlendOperation;

@@ -395,15 +395,21 @@ struct SunView {
 };
 
 struct SunMaps {
+    static constexpr uint32_t kBloomMips = 5;
     bool attempted = false;
     std::unique_ptr<plume::RenderTexture> depth[2], sky_vis_depth;
     std::unique_ptr<plume::RenderFramebuffer> framebuffer[2], sky_vis_fb;
     std::unique_ptr<plume::RenderPipelineLayout> caster_layout, caster_ate_layout, gbuf_layout, gbuf_ate_layout, gbuf_pbr_layout, receiver_layout, composite_layout;
+    std::unique_ptr<plume::RenderPipelineLayout> hdr_haze_layout, bloom_layout, hdr_tonemap_layout;
     std::unique_ptr<plume::RenderPipeline> caster_pipeline, caster_ate_pipeline, gbuf_pipeline, gbuf_ate_pipeline, gbuf_pbr_pipeline, gbuf_pbr_ate_pipeline, receiver_pipeline, mask_pipeline, composite_pipeline;
+    std::unique_ptr<plume::RenderPipeline> hdr_haze_pipeline, bloom_down_pipeline, bloom_up_pipeline, hdr_tonemap_pipeline;
     std::unique_ptr<plume::RenderTexture> scene_color, scene_depth, shadow_mask, ao_mask, gi_mask, albedo_copy, gbuf_normal, gbuf_mat, gbuf_depth;
+    std::unique_ptr<plume::RenderTexture> hdr_color, hdr_hazed, bloom_mip[kBloomMips];
     std::unique_ptr<plume::RenderBuffer> night_ubo;
-    std::unique_ptr<plume::RenderDescriptorSet> receiver_set, composite_set;
-    std::unique_ptr<plume::RenderFramebuffer> scene_framebuffer, mask_fb, gbuf_fb;
+    std::unique_ptr<plume::RenderDescriptorSet> receiver_set, composite_set, hdr_haze_set, hdr_tonemap_set;
+    std::unique_ptr<plume::RenderDescriptorSet> bloom_down_set[kBloomMips], bloom_up_set[kBloomMips - 1];
+    std::unique_ptr<plume::RenderFramebuffer> scene_framebuffer, mask_fb, gbuf_fb, hdr_fb, hdr_fx_fb, hdr_hazed_fb, bloom_fb[kBloomMips];
+    uint32_t bloom_size[kBloomMips][2] = {};
     uint64_t color_image = 0, depth_image = 0;
     sun_cascades::CascadeHistory cascade_history{};
     sun_cascades::View cached_far_view{};
@@ -446,6 +452,7 @@ struct Renderer {
     std::unique_ptr<plume::RenderCommandQueue> queue;
     std::unique_ptr<plume::RenderCommandList> list;
     PipelineCache scene;
+    PipelineCache scene_hdr;
     ModernFastShaders modern_fast;
     bool static_queue_projection = false;
     std::unique_ptr<plume::RenderBuffer> environment_buffer;
@@ -1712,8 +1719,12 @@ bool init() {
         return false;
     }
     const uint32_t prewarmed = g_r.scene.prewarm_classic_pipelines(g_config.plume_modern);
-    LOG(LOG_CORE, "[R02B_PSO] prewarmed %u Classic pipelines at init (total=%zu)",
-        prewarmed, g_r.scene.size());
+    uint32_t prewarmed_hdr = 0;
+    if (g_r.scene_hdr.initialize(*dev, plume::RenderFormat::R16G16B16A16_FLOAT, true)) {
+        prewarmed_hdr = g_r.scene_hdr.prewarm_hdr_fx_pipelines();
+    }
+    LOG(LOG_CORE, "[R02B_PSO] prewarmed %u Classic + %u HDR-FX pipelines at init (total=%zu)",
+        prewarmed, prewarmed_hdr, g_r.scene.size() + g_r.scene_hdr.size());
     visual_inspector::set_repick_callback(repick_visual_inspector_cached);
     float environment[8]{};
     if (const auto *authored = environment_override()) {
@@ -3135,9 +3146,39 @@ plume::RenderDescriptorSetDesc sun_composite_desc() {
     return plume::RenderDescriptorSetDesc(ranges, 12);
 }
 
+plume::RenderDescriptorSetDesc hdr_haze_desc() {
+    static const plume::RenderDescriptorRange ranges[] = {
+        {plume::RenderDescriptorRangeType::TEXTURE, 0, 1},
+        {plume::RenderDescriptorRangeType::TEXTURE, 1, 1},
+        {plume::RenderDescriptorRangeType::TEXTURE, 2, 1},
+        {plume::RenderDescriptorRangeType::CONSTANT_BUFFER, 3, 1},
+    };
+    return plume::RenderDescriptorSetDesc(ranges, 4);
+}
+
+plume::RenderDescriptorSetDesc bloom_desc() {
+    static const plume::RenderDescriptorRange ranges[] = {
+        {plume::RenderDescriptorRangeType::TEXTURE, 0, 1},
+        {plume::RenderDescriptorRangeType::SAMPLER, 1, 1},
+    };
+    return plume::RenderDescriptorSetDesc(ranges, 2);
+}
+
+plume::RenderDescriptorSetDesc hdr_tonemap_desc() {
+    static const plume::RenderDescriptorRange ranges[] = {
+        {plume::RenderDescriptorRangeType::TEXTURE, 0, 1},
+        {plume::RenderDescriptorRangeType::TEXTURE, 1, 1},
+        {plume::RenderDescriptorRangeType::SAMPLER, 2, 1},
+        {plume::RenderDescriptorRangeType::CONSTANT_BUFFER, 3, 1},
+    };
+    return plume::RenderDescriptorSetDesc(ranges, 4);
+}
+
 bool ensure_sun_maps() {
     SunMaps &maps = g_r.sun_maps;
-    if (maps.attempted) return maps.caster_pipeline && maps.gbuf_pipeline && maps.mask_pipeline && maps.composite_pipeline;
+    if (maps.attempted) return maps.caster_pipeline && maps.gbuf_pipeline && maps.mask_pipeline &&
+                               maps.composite_pipeline && maps.hdr_haze_pipeline &&
+                               maps.bloom_down_pipeline && maps.bloom_up_pipeline && maps.hdr_tonemap_pipeline;
     VkFormatProperties formats{};
     vkGetPhysicalDeviceFormatProperties(g_r.dev->physicalDevice, VK_FORMAT_D32_SFLOAT, &formats);
     maps.attempted = true;
@@ -3155,6 +3196,9 @@ bool ensure_sun_maps() {
     const RenderDescriptorSetDesc comp_desc = sun_composite_desc();
     const RenderDescriptorSetDesc tex_desc = scene::texture_desc();
     const RenderDescriptorSetDesc pbr_desc = gbuf_pbr_desc();
+    const RenderDescriptorSetDesc haze_d = hdr_haze_desc();
+    const RenderDescriptorSetDesc bloom_d = bloom_desc();
+    const RenderDescriptorSetDesc tm_d = hdr_tonemap_desc();
     maps.caster_layout = g_r.dev->createPipelineLayout(RenderPipelineLayoutDesc(&caster_pc, 1, nullptr, 0, false, true));
     maps.caster_ate_layout = g_r.dev->createPipelineLayout(RenderPipelineLayoutDesc(&caster_pc, 1, &tex_desc, 1, false, true));
     maps.gbuf_layout = g_r.dev->createPipelineLayout(RenderPipelineLayoutDesc(&gbuf_pc, 1, nullptr, 0, false, true));
@@ -3162,6 +3206,9 @@ bool ensure_sun_maps() {
     maps.gbuf_pbr_layout = g_r.dev->createPipelineLayout(RenderPipelineLayoutDesc(&gbuf_pc, 1, &pbr_desc, 1, false, true));
     maps.receiver_layout = g_r.dev->createPipelineLayout(RenderPipelineLayoutDesc(&receiver_pc, 1, &desc, 1));
     maps.composite_layout = g_r.dev->createPipelineLayout(RenderPipelineLayoutDesc(&receiver_pc, 1, &comp_desc, 1));
+    maps.hdr_haze_layout = g_r.dev->createPipelineLayout(RenderPipelineLayoutDesc(&receiver_pc, 1, &haze_d, 1));
+    maps.bloom_layout = g_r.dev->createPipelineLayout(RenderPipelineLayoutDesc(&receiver_pc, 1, &bloom_d, 1));
+    maps.hdr_tonemap_layout = g_r.dev->createPipelineLayout(RenderPipelineLayoutDesc(&receiver_pc, 1, &tm_d, 1));
     auto caster = g_r.dev->createShader(k_native_vs_sun_caster, sizeof k_native_vs_sun_caster, "vs_sun_caster", RenderShaderFormat::SPIRV);
     auto caster_ate_vs = g_r.dev->createShader(k_native_vs_sun_caster_ate, sizeof k_native_vs_sun_caster_ate, "vs_sun_caster_ate", RenderShaderFormat::SPIRV);
     auto caster_ate_ps = g_r.dev->createShader(k_native_ps_sun_caster_ate, sizeof k_native_ps_sun_caster_ate, "ps_sun_caster_ate", RenderShaderFormat::SPIRV);
@@ -3174,10 +3221,16 @@ bool ensure_sun_maps() {
     auto quad = g_r.dev->createShader(k_native_vs_sun_receiver, sizeof k_native_vs_sun_receiver, "vs_sun_receiver", RenderShaderFormat::SPIRV);
     auto resolve = g_r.dev->createShader(k_native_ps_sun_receiver, sizeof k_native_ps_sun_receiver, "ps_sun_receiver", RenderShaderFormat::SPIRV);
     auto composite = g_r.dev->createShader(k_native_ps_sun_composite, sizeof k_native_ps_sun_composite, "ps_sun_composite", RenderShaderFormat::SPIRV);
+    auto hdr_haze = g_r.dev->createShader(k_native_ps_hdr_haze, sizeof k_native_ps_hdr_haze, "ps_hdr_haze", RenderShaderFormat::SPIRV);
+    auto bloom_dn = g_r.dev->createShader(k_native_ps_bloom_downsample, sizeof k_native_ps_bloom_downsample, "ps_bloom_downsample", RenderShaderFormat::SPIRV);
+    auto bloom_up = g_r.dev->createShader(k_native_ps_bloom_upsample, sizeof k_native_ps_bloom_upsample, "ps_bloom_upsample", RenderShaderFormat::SPIRV);
+    auto hdr_tm = g_r.dev->createShader(k_native_ps_hdr_tonemap, sizeof k_native_ps_hdr_tonemap, "ps_hdr_tonemap", RenderShaderFormat::SPIRV);
     if (!maps.caster_layout || !maps.caster_ate_layout || !maps.gbuf_layout || !maps.gbuf_ate_layout ||
         !maps.gbuf_pbr_layout || !maps.receiver_layout || !maps.composite_layout ||
+        !maps.hdr_haze_layout || !maps.bloom_layout || !maps.hdr_tonemap_layout ||
         !caster || !caster_ate_vs || !caster_ate_ps || !gbuf_vs || !gbuf_ps || !gbuf_ate_vs || !gbuf_ate_ps ||
-        !gbuf_pbr_ps || !gbuf_pbr_ate_ps || !quad || !resolve || !composite) return false;
+        !gbuf_pbr_ps || !gbuf_pbr_ate_ps || !quad || !resolve || !composite ||
+        !hdr_haze || !bloom_dn || !bloom_up || !hdr_tm) return false;
     for (size_t i = 0; i < 2; ++i) {
         maps.depth[i] = g_r.dev->createTexture(RenderTextureDesc::DepthTarget(res, res, RenderFormat::D32_FLOAT));
         if (!maps.depth[i]) return false;
@@ -3278,7 +3331,7 @@ bool ensure_sun_maps() {
     d.renderTargetBlend[2].renderTargetWriteMask = 15;
     maps.mask_pipeline = g_r.dev->createGraphicsPipeline(d);
 
-    // Pass 2B: Full-screen Decoupled GI + Bilateral Multi-Bounce AO + Shadow Resolve -> s.color (OPAQUE write)
+    // Pass 2B: Full-screen Decoupled GI + PBR Resolve -> TRUE LINEAR HDR R16G16B16A16_FLOAT!
     d = RenderGraphicsPipelineDesc{};
     d.pipelineLayout = maps.composite_layout.get();
     d.vertexShader = quad.get();
@@ -3286,10 +3339,44 @@ bool ensure_sun_maps() {
     d.primitiveTopology = RenderPrimitiveTopology::TRIANGLE_LIST;
     d.cullMode = RenderCullMode::NONE;
     d.renderTargetCount = 1;
+    d.renderTargetFormat[0] = RenderFormat::R16G16B16A16_FLOAT;
+    d.renderTargetBlend[0] = RenderBlendDesc{};
+    d.renderTargetBlend[0].renderTargetWriteMask = 15;
+    maps.composite_pipeline = g_r.dev->createGraphicsPipeline(d);
+
+    // Layer 7 Pass 3A: True 3D Depth-Based Aerial Perspective + Night Stadium Haze -> R16G16B16A16_FLOAT
+    d.pipelineLayout = maps.hdr_haze_layout.get();
+    d.pixelShader = hdr_haze.get();
+    maps.hdr_haze_pipeline = g_r.dev->createGraphicsPipeline(d);
+
+    // Layer 7 Pass 3B: 5-Mip Karis HDR Bloom Downsample -> R16G16B16A16_FLOAT (opaque write)
+    d.pipelineLayout = maps.bloom_layout.get();
+    d.pixelShader = bloom_dn.get();
+    maps.bloom_down_pipeline = g_r.dev->createGraphicsPipeline(d);
+
+    // Layer 7 Pass 3B: 5-Mip Tent HDR Bloom Upsample -> R16G16B16A16_FLOAT (hardware ADD: ONE + ONE)
+    d.pixelShader = bloom_up.get();
+    d.renderTargetBlend[0].blendEnabled = true;
+    d.renderTargetBlend[0].srcBlend = RenderBlend::ONE;
+    d.renderTargetBlend[0].dstBlend = RenderBlend::ONE;
+    d.renderTargetBlend[0].blendOp = RenderBlendOperation::ADD;
+    d.renderTargetBlend[0].srcBlendAlpha = RenderBlend::ONE;
+    d.renderTargetBlend[0].dstBlendAlpha = RenderBlend::ONE;
+    d.renderTargetBlend[0].blendOpAlpha = RenderBlendOperation::ADD;
+    maps.bloom_up_pipeline = g_r.dev->createGraphicsPipeline(d);
+
+    // Layer 7 Pass 3C: Linear AgX Filmic Tonemap + Exact sRGB Encode -> s.color (R8G8B8A8_UNORM, mask=7!)
+    d = RenderGraphicsPipelineDesc{};
+    d.pipelineLayout = maps.hdr_tonemap_layout.get();
+    d.vertexShader = quad.get();
+    d.pixelShader = hdr_tm.get();
+    d.primitiveTopology = RenderPrimitiveTopology::TRIANGLE_LIST;
+    d.cullMode = RenderCullMode::NONE;
+    d.renderTargetCount = 1;
     d.renderTargetFormat[0] = RenderFormat::R8G8B8A8_UNORM;
     d.renderTargetBlend[0] = RenderBlendDesc{};
-    d.renderTargetBlend[0].renderTargetWriteMask = 7; // Keep retail framebuffer alpha.
-    maps.composite_pipeline = g_r.dev->createGraphicsPipeline(d);
+    d.renderTargetBlend[0].renderTargetWriteMask = 7; // Preserve retail framebuffer alpha!
+    maps.hdr_tonemap_pipeline = g_r.dev->createGraphicsPipeline(d);
 
     auto valid_pl = [](std::unique_ptr<RenderPipeline> &p) {
         if (p && !static_cast<VulkanGraphicsPipeline *>(p.get())->vk) p.reset();
@@ -3302,29 +3389,40 @@ bool ensure_sun_maps() {
     valid_pl(maps.gbuf_pbr_ate_pipeline);
     valid_pl(maps.mask_pipeline);
     valid_pl(maps.composite_pipeline);
+    valid_pl(maps.hdr_haze_pipeline);
+    valid_pl(maps.bloom_down_pipeline);
+    valid_pl(maps.bloom_up_pipeline);
+    valid_pl(maps.hdr_tonemap_pipeline);
     return maps.caster_pipeline && maps.caster_ate_pipeline && maps.gbuf_pipeline &&
            maps.gbuf_ate_pipeline && maps.gbuf_pbr_pipeline && maps.gbuf_pbr_ate_pipeline &&
-           maps.mask_pipeline && maps.composite_pipeline;
+           maps.mask_pipeline && maps.composite_pipeline && maps.hdr_haze_pipeline &&
+           maps.bloom_down_pipeline && maps.bloom_up_pipeline && maps.hdr_tonemap_pipeline;
 }
 
 bool bind_sun_target(const gs::hw::NativeSurfaces &surface) {
     SunMaps &maps = g_r.sun_maps;
-    if (maps.receiver_set && maps.composite_set && maps.shadow_mask && maps.ao_mask && maps.gi_mask && maps.mask_fb &&
+    if (maps.receiver_set && maps.composite_set && maps.hdr_haze_set && maps.hdr_tonemap_set &&
+        maps.shadow_mask && maps.ao_mask && maps.gi_mask && maps.mask_fb &&
         maps.albedo_copy && maps.gbuf_normal && maps.gbuf_mat && maps.gbuf_depth && maps.gbuf_fb && maps.sky_vis_depth &&
+        maps.hdr_color && maps.hdr_hazed && maps.hdr_fb && maps.hdr_fx_fb && maps.hdr_hazed_fb &&
+        maps.bloom_mip[0] && maps.bloom_fb[0] &&
         maps.color_image == surface.color && maps.depth_image == surface.depth &&
         maps.size[0] == surface.width && maps.size[1] == surface.height)
         return true;
 
-    if (maps.receiver_set || maps.composite_set) {
+    if (maps.receiver_set || maps.composite_set || maps.hdr_haze_set || maps.hdr_tonemap_set) {
         Trash t{g_r.vb};
         t.sets[0] = std::move(maps.receiver_set);
         t.sets[1] = std::move(maps.composite_set);
         t.fb = std::move(maps.scene_framebuffer);
         t.tex = std::move(maps.scene_color);
         g_r.trash.push_back(std::move(t));
-        Trash old_depth{g_r.vb};
-        old_depth.tex = std::move(maps.scene_depth);
-        g_r.trash.push_back(std::move(old_depth));
+        Trash t2{g_r.vb};
+        t2.sets[0] = std::move(maps.hdr_haze_set);
+        t2.sets[1] = std::move(maps.hdr_tonemap_set);
+        t2.fb = std::move(maps.hdr_fx_fb);
+        t2.tex = std::move(maps.scene_depth);
+        g_r.trash.push_back(std::move(t2));
     }
     const uint32_t sw = surface.width, sh = surface.height;
     const uint32_t mscale = (sw >= 1280u) ? 2u : 1u;
@@ -3345,29 +3443,86 @@ bool bind_sun_target(const gs::hw::NativeSurfaces &surface) {
         maps.mask_size[1] = mh;
         maps.mask_scale = mscale;
     }
-    if (!maps.albedo_copy || !maps.gbuf_normal || !maps.gbuf_mat || !maps.gbuf_depth || maps.size[0] != sw || maps.size[1] != sh) {
+    if (!maps.albedo_copy || !maps.gbuf_normal || !maps.gbuf_mat || !maps.gbuf_depth ||
+        !maps.hdr_color || !maps.hdr_hazed || !maps.bloom_mip[0] || maps.size[0] != sw || maps.size[1] != sh) {
         if (maps.gbuf_normal) { Trash q{g_r.vb}; q.fb = std::move(maps.gbuf_fb); q.tex = std::move(maps.gbuf_normal); g_r.trash.push_back(std::move(q)); }
         if (maps.gbuf_mat)    { Trash q{g_r.vb}; q.tex = std::move(maps.gbuf_mat); g_r.trash.push_back(std::move(q)); }
         if (maps.gbuf_depth)  { Trash q{g_r.vb}; q.tex = std::move(maps.gbuf_depth); g_r.trash.push_back(std::move(q)); }
         if (maps.albedo_copy) { Trash q{g_r.vb}; q.tex = std::move(maps.albedo_copy); g_r.trash.push_back(std::move(q)); }
+        if (maps.hdr_color)   { Trash q{g_r.vb}; q.fb = std::move(maps.hdr_fb); q.tex = std::move(maps.hdr_color); g_r.trash.push_back(std::move(q)); }
+        if (maps.hdr_hazed)   { Trash q{g_r.vb}; q.fb = std::move(maps.hdr_hazed_fb); q.tex = std::move(maps.hdr_hazed); g_r.trash.push_back(std::move(q)); }
+        for (uint32_t m = 0; m < SunMaps::kBloomMips; ++m) {
+            if (maps.bloom_mip[m] || maps.bloom_fb[m] || maps.bloom_down_set[m]) {
+                Trash q{g_r.vb};
+                q.fb = std::move(maps.bloom_fb[m]);
+                q.tex = std::move(maps.bloom_mip[m]);
+                q.sets[0] = std::move(maps.bloom_down_set[m]);
+                if (m + 1 < SunMaps::kBloomMips) q.sets[1] = std::move(maps.bloom_up_set[m]);
+                g_r.trash.push_back(std::move(q));
+            }
+        }
         maps.albedo_copy = g_r.dev->createTexture(plume::RenderTextureDesc::Texture2D(sw, sh, 1, plume::RenderFormat::R8G8B8A8_UNORM));
         maps.gbuf_normal = g_r.dev->createTexture(plume::RenderTextureDesc::ColorTarget(sw, sh, plume::RenderFormat::R16G16B16A16_FLOAT));
         maps.gbuf_mat    = g_r.dev->createTexture(plume::RenderTextureDesc::ColorTarget(sw, sh, plume::RenderFormat::R8G8B8A8_UNORM));
         maps.gbuf_depth  = g_r.dev->createTexture(plume::RenderTextureDesc::DepthTarget(sw, sh, plume::RenderFormat::D32_FLOAT));
-        if (!maps.albedo_copy || !maps.gbuf_normal || !maps.gbuf_mat || !maps.gbuf_depth) return false;
+        maps.hdr_color   = g_r.dev->createTexture(plume::RenderTextureDesc::ColorTarget(sw, sh, plume::RenderFormat::R16G16B16A16_FLOAT));
+        maps.hdr_hazed   = g_r.dev->createTexture(plume::RenderTextureDesc::ColorTarget(sw, sh, plume::RenderFormat::R16G16B16A16_FLOAT));
+        if (!maps.albedo_copy || !maps.gbuf_normal || !maps.gbuf_mat || !maps.gbuf_depth || !maps.hdr_color || !maps.hdr_hazed)
+            return false;
         const plume::RenderTexture *gb_att[] = {maps.gbuf_normal.get(), maps.gbuf_mat.get()};
         maps.gbuf_fb = g_r.dev->createFramebuffer(plume::RenderFramebufferDesc(gb_att, 2, maps.gbuf_depth.get()));
-        if (!maps.gbuf_fb) return false;
+        const plume::RenderTexture *hc_att[] = {maps.hdr_color.get()};
+        maps.hdr_fb = g_r.dev->createFramebuffer(plume::RenderFramebufferDesc(hc_att, 1));
+        const plume::RenderTexture *hh_att[] = {maps.hdr_hazed.get()};
+        maps.hdr_hazed_fb = g_r.dev->createFramebuffer(plume::RenderFramebufferDesc(hh_att, 1));
+        if (!maps.gbuf_fb || !maps.hdr_fb || !maps.hdr_hazed_fb) return false;
+
+        uint32_t bw = std::max(1u, sw / 2u), bh = std::max(1u, sh / 2u);
+        for (uint32_t m = 0; m < SunMaps::kBloomMips; ++m) {
+            maps.bloom_size[m][0] = bw;
+            maps.bloom_size[m][1] = bh;
+            maps.bloom_mip[m] = g_r.dev->createTexture(plume::RenderTextureDesc::ColorTarget(bw, bh, plume::RenderFormat::R16G16B16A16_FLOAT));
+            if (!maps.bloom_mip[m]) return false;
+            const plume::RenderTexture *bm_att[] = {maps.bloom_mip[m].get()};
+            maps.bloom_fb[m] = g_r.dev->createFramebuffer(plume::RenderFramebufferDesc(bm_att, 1));
+            if (!maps.bloom_fb[m]) return false;
+            bw = std::max(1u, bw / 2u);
+            bh = std::max(1u, bh / 2u);
+        }
+        const auto sampled_init = plume::RenderTextureLayout::SHADER_READ;
+        // Sampler 14 = linear filter + CLAMP U + CLAMP V (ideal for bloom pyramid!)
+        plume::RenderSampler *lin_clamp = g_r.samplers[14].get();
+        for (uint32_t m = 0; m < SunMaps::kBloomMips; ++m) {
+            maps.bloom_down_set[m] = g_r.dev->createDescriptorSet(bloom_desc());
+            if (!maps.bloom_down_set[m]) return false;
+            plume::RenderTexture *src_tex = (m == 0) ? maps.hdr_hazed.get() : maps.bloom_mip[m - 1].get();
+            maps.bloom_down_set[m]->setTexture(0, src_tex, sampled_init);
+            maps.bloom_down_set[m]->setSampler(1, lin_clamp);
+        }
+        for (uint32_t m = 0; m + 1 < SunMaps::kBloomMips; ++m) {
+            maps.bloom_up_set[m] = g_r.dev->createDescriptorSet(bloom_desc());
+            if (!maps.bloom_up_set[m]) return false;
+            maps.bloom_up_set[m]->setTexture(0, maps.bloom_mip[m + 1].get(), sampled_init);
+            maps.bloom_up_set[m]->setSampler(1, lin_clamp);
+        }
     }
     auto color = make_wrapper(surface.color, sw, sh, false);
     auto depth = make_wrapper(surface.depth, sw, sh, true);
     const plume::RenderTexture *attachments[] = {color.get()};
     auto framebuffer = g_r.dev->createFramebuffer(plume::RenderFramebufferDesc(attachments, 1));
+    const plume::RenderTexture *hdr_fx_att[] = {maps.hdr_color.get()};
+    auto hdr_fx_fb = g_r.dev->createFramebuffer(plume::RenderFramebufferDesc(hdr_fx_att, 1, depth.get()));
     auto set = g_r.dev->createDescriptorSet(sun_receiver_desc());
     auto cset = g_r.dev->createDescriptorSet(sun_composite_desc());
-    if (!framebuffer || !set || !cset || !static_cast<plume::VulkanFramebuffer *>(framebuffer.get())->vk ||
+    auto hset = g_r.dev->createDescriptorSet(hdr_haze_desc());
+    auto tmset = g_r.dev->createDescriptorSet(hdr_tonemap_desc());
+    if (!framebuffer || !hdr_fx_fb || !set || !cset || !hset || !tmset ||
+        !static_cast<plume::VulkanFramebuffer *>(framebuffer.get())->vk ||
+        !static_cast<plume::VulkanFramebuffer *>(hdr_fx_fb.get())->vk ||
         !static_cast<plume::VulkanDescriptorSet *>(set.get())->vk ||
-        !static_cast<plume::VulkanDescriptorSet *>(cset.get())->vk) return false;
+        !static_cast<plume::VulkanDescriptorSet *>(cset.get())->vk ||
+        !static_cast<plume::VulkanDescriptorSet *>(hset.get())->vk ||
+        !static_cast<plume::VulkanDescriptorSet *>(tmset.get())->vk) return false;
     const auto sampled = plume::RenderTextureLayout::SHADER_READ;
     set->setTexture(0, depth.get(), sampled);
     set->setTexture(1, maps.depth[0].get(), sampled);
@@ -3389,18 +3544,32 @@ bool bind_sun_target(const gs::hw::NativeSurfaces &surface) {
     cset->setTexture(10, ensure_micro_detail_tex(), sampled);
     cset->setSampler(11, g_r.samplers[8].get());
 
+    hset->setTexture(0, maps.hdr_color.get(), sampled);
+    hset->setTexture(1, depth.get(), sampled);
+    hset->setTexture(2, maps.sky_vis_depth.get(), sampled);
+    hset->setBuffer(3, maps.night_ubo.get(), sizeof(GiShadowConstants));
+
+    tmset->setTexture(0, maps.hdr_hazed.get(), sampled);
+    tmset->setTexture(1, maps.bloom_mip[0].get(), sampled);
+    tmset->setSampler(2, g_r.samplers[14].get());
+    tmset->setBuffer(3, maps.night_ubo.get(), sizeof(GiShadowConstants));
+
     maps.scene_color = std::move(color);
     maps.scene_depth = std::move(depth);
     maps.scene_framebuffer = std::move(framebuffer);
+    maps.hdr_fx_fb = std::move(hdr_fx_fb);
     maps.receiver_set = std::move(set);
     maps.composite_set = std::move(cset);
+    maps.hdr_haze_set = std::move(hset);
+    maps.hdr_tonemap_set = std::move(tmset);
     maps.color_image = surface.color;
     maps.depth_image = surface.depth;
     maps.size[0] = sw;
     maps.size[1] = sh;
     ++maps.scene_binds;
-    std::fprintf(stderr, "[sun] decoupled GI+shadow attachments bound %ux%u (mask %ux%u, scale=%u)\n",
-                 sw, sh, mw, mh, mscale);
+    std::fprintf(stderr, "[sun] Layer 7 HDR+Bloom+AgX bound %ux%u (mask %ux%u, bloom 5-mip %ux%u..%ux%u)\n",
+                 sw, sh, mw, mh, maps.bloom_size[0][0], maps.bloom_size[0][1],
+                 maps.bloom_size[SunMaps::kBloomMips - 1][0], maps.bloom_size[SunMaps::kBloomMips - 1][1]);
     return true;
 }
 
@@ -3916,7 +4085,7 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
             const float vp_cz_f[4] = {float(vp[2][0]), float(vp[2][1]), float(vp[2][2]), float(vp[2][3])};
             const float vp_cw_f[4] = {float(vp[3][0]), float(vp[3][1]), float(vp[3][2]), float(vp[3][3])};
             const auto frust = world_visibility::frustum6_from_clip_rows(vp_cx_f, vp_cy_f, vp_cz_f, vp_cw_f);
-            const bool dbg_missing = (dbg_mode == 8);
+            const bool dbg_missing = (dbg_mode == 10);
             const size_t n_obj = cooked_world->object_count();
             for (size_t oi = 0; oi < n_obj; ++oi) {
                 if (!cooked_world->object_alive(oi)) continue;
@@ -4016,12 +4185,12 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
                 want_pipe = GbufPipe::Ate;
                 want_ds = caster.ate_set;
             }
-            if (dbg_mode == 8 && (want_pipe == GbufPipe::Plain || want_pipe == GbufPipe::Ate))
+            if (dbg_mode == 10 && (want_pipe == GbufPipe::Plain || want_pipe == GbufPipe::Ate))
                 pbr_flg |= 4u;
             gbuf_caster_draws.push_back({want_pipe, want_ds, ci, pbr_flg});
         }
-        // One-shot live runtime PBR coverage dump when dbg_pbr_missing (debug_mode == 8) is active!
-        if (dbg_mode == 8) {
+        // One-shot live runtime PBR coverage dump when dbg_pbr_missing (debug_mode == 10) is active!
+        if (dbg_mode == 10) {
             static uint64_t last_dump_frame = ~0ull;
             if (last_dump_frame != input.shadow.frame) {
                 last_dump_frame = input.shadow.frame;
@@ -4386,7 +4555,7 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
     list.drawInstanced(3, 1, 0, 0);
     list.setFramebuffer(nullptr);
 
-    // ---- PASS 2B: DECOUPLED GI + ROOF OCCLUSION + BILATERAL BENT-NORMAL AO & SSGI + FILAMENT GGX PBR ----
+    // ---- PASS 2B: DECOUPLED GI + PBR RESOLVE -> TRUE LINEAR HDR (R16G16B16A16_FLOAT) ----
     const RenderTextureBarrier comp_in[] = {
         {maps.shadow_mask.get(), sampled},
         {maps.ao_mask.get(),     sampled},
@@ -4394,10 +4563,10 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
         {maps.gbuf_mat.get(),    sampled},
         {maps.gbuf_depth.get(),  sampled},
         {maps.sky_vis_depth.get(), sampled},
-        {color, RenderTextureLayout::COLOR_WRITE},
+        {maps.hdr_color.get(), RenderTextureLayout::COLOR_WRITE},
     };
     list.barriers(graphics, comp_in, 7);
-    list.setFramebuffer(maps.scene_framebuffer.get());
+    list.setFramebuffer(maps.hdr_fb.get());
     list.setViewports(RenderViewport(0, 0, float(surface.width), float(surface.height)));
     list.setScissors(RenderRect(sc_x0, sc_y0, sc_x1, sc_y1));
     list.setGraphicsPipelineLayout(maps.composite_layout.get());
@@ -4406,6 +4575,189 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
     list.setGraphicsPushConstants(0, &pc, 0, sizeof pc);
     list.drawInstanced(3, 1, 0, 0);
     list.setFramebuffer(nullptr);
+
+    // ---- PASS 2C: DEFERRED PASS_PARTICLE & PASS_FLARE DIRECTLY INTO LINEAR HDR (WITH DEPTH TEST!) ----
+    uint32_t hdr_fx_draws = 0;
+    if (!g_r.deferred_fx.empty() && g_r.scene_hdr.layout() && (eff_mode == 0 || eff_mode == 8 || eff_mode == 9)) {
+        // Ensure any freshly queued particle/flare meshes & textures are uploaded before binding!
+        for (const auto &dfx : g_r.deferred_fx) {
+            if (dfx.item.mesh && !dfx.item.mesh->buf && dfx.item.mesh->cpu)
+                gpu_mesh(dfx.item.p.mesh);
+        }
+        if (!g_r.uploads.empty()) record_uploads(&list);
+
+        const RenderTextureBarrier fx_in[] = {
+            {maps.hdr_color.get(), RenderTextureLayout::COLOR_WRITE},
+            {maps.scene_depth.get(), RenderTextureLayout::DEPTH_WRITE},
+        };
+        list.barriers(graphics, fx_in, 2);
+        list.setFramebuffer(maps.hdr_fx_fb.get());
+        list.setViewports(RenderViewport(0, 0, float(surface.width), float(surface.height)));
+        list.setGraphicsPipelineLayout(g_r.scene_hdr.layout());
+        if (g_r.environment_set) list.setGraphicsDescriptorSet(g_r.environment_set.get(), 1);
+        const int sc = std::max(1, surface.scale);
+        const uint32_t gw = surface.width / uint32_t(sc), gh = surface.height / uint32_t(sc);
+        const double inv_gw2 = 2.0 / double(std::max(1u, gw));
+        const double inv_gh2 = 2.0 / double(std::max(1u, gh));
+        RenderPipeline *bound_fx_pipe = nullptr;
+        RenderDescriptorSet *bound_fx_ds = nullptr;
+        std::vector<Renderer::DeferredFxItem> remaining_fx;
+        for (auto &dfx : g_r.deferred_fx) {
+            if (!(dfx.target == input.target)) {
+                remaining_fx.push_back(std::move(dfx));
+                continue;
+            }
+            Item &it = dfx.item;
+            if (!it.mesh || !it.mesh->buf || !it.mesh->cpu || it.mesh->cpu->indices.empty()) continue;
+            uint32_t fkey = it.pipeline & ~(K_MODERN | K_SCENE_INPUTS | K_BOOTSTRAP_QUAD | K_VFX_BILLBOARD | K_STATIC_QUEUE);
+            RenderPipeline *fp = g_r.scene_hdr.pipeline(fkey);
+            if (!fp || !static_cast<VulkanGraphicsPipeline *>(fp)->vk) continue;
+            Texture *ft = it.tex ? it.tex : &g_r.white;
+            uint32_t fsamp = it.tex ? it.sampler : 0u;
+            RenderDescriptorSet *fds = ft->sets[fsamp] ? ft->sets[fsamp].get() : texture_set(ft, fsamp);
+            if (!fds || !static_cast<VulkanDescriptorSet *>(fds)->vk) continue;
+
+            PushConstants fpc = it.pc;
+            const double kx = (0.5 - it.ox) * inv_gw2 - 1.0, ky = (0.5 - it.oy) * inv_gh2 - 1.0;
+            const double ws_fx = it.p.w_scale > 0 ? double(it.p.w_scale) : 1.0;
+            for (int c = 0; c < 4; ++c) {
+                fpc.cx[c] = float((it.a[0][c] * inv_gw2 + it.a[3][c] * kx) * ws_fx);
+                fpc.cy[c] = float((it.a[1][c] * inv_gh2 + it.a[3][c] * ky) * ws_fx);
+                fpc.cz[c] = float(it.a[2][c] * it.zscale * ws_fx);
+                fpc.cw[c] = float(it.a[3][c] * ws_fx);
+            }
+            // Explicit physical HDR radiance gain by pass tag & blend mode (zero SDR threshold cheating!):
+            //   PASS_FLARE (stadium/bridge/sun flares): 3.2 (day) / 4.8 (night) -> true HDR > 1.0!
+            //   PASS_PARTICLE additive (sparks/fire/flames): 2.4 (day) / 3.4 (night) -> true HDR > 1.0!
+            //   PASS_PARTICLE alpha-blended (dust/smoke): 1.0 (day) / 0.24 (night) -> grounded night dust!
+            const uint32_t bmode = fkey & 15u;
+            const bool is_gen = (fkey & K_GENERIC) != 0;
+            const bool is_add = is_gen ? (((fkey >> 18) & 3u) == 1u && ((fkey >> 20) & 3u) == 0u)
+                                       : (bmode == B_ADD || bmode == B_DST_ADD);
+            float hdr_gain = is_day ? 1.0f : 0.24f;
+            if (it.p.pass_tag == RenderPassTag::PASS_FLARE) {
+                hdr_gain = is_day ? 3.2f : 4.8f;
+            } else if (is_add) {
+                hdr_gain = is_day ? 2.4f : 3.4f;
+            }
+            fpc.light[3] = hdr_gain;
+
+            if (fp != bound_fx_pipe) { list.setPipeline(fp); bound_fx_pipe = fp; }
+            if (fds != bound_fx_ds) { list.setGraphicsDescriptorSet(fds, 0); bound_fx_ds = fds; }
+            const int32_t fx0 = std::max(0, it.sc[0]) * sc, fy0 = std::max(0, it.sc[1]) * sc;
+            const int32_t fx1 = std::max(fx0, std::min(int32_t(gw), it.sc[2] + 1) * sc);
+            const int32_t fy1 = std::max(fy0, std::min(int32_t(gh), it.sc[3] + 1) * sc);
+            list.setScissors(RenderRect(fx0, fy0, fx1, fy1));
+            bind_indexed_mesh(list, *it.mesh->buf, uint32_t(it.mesh->cpu->vertices.size() * sizeof(Vertex)),
+                              it.mesh->index_offset, uint32_t(it.mesh->cpu->indices.size() * sizeof(uint32_t)),
+                              it.mesh->vertex_offset);
+            list.setGraphicsPushConstants(0, &fpc, 0, sizeof fpc);
+            list.drawIndexedInstanced(uint32_t(it.mesh->cpu->indices.size()), 1, 0, 0, 0);
+            ++hdr_fx_draws;
+        }
+        list.setFramebuffer(nullptr);
+        g_r.deferred_fx = std::move(remaining_fx);
+        const RenderTextureBarrier fx_out(maps.scene_depth.get(), sampled);
+        list.barriers(graphics, &fx_out, 1);
+    }
+
+    // ---- LAYER 7 PASS 3A: TRUE 3D DEPTH-BASED AERIAL PERSPECTIVE + NIGHT STADIUM HAZE ----
+    {
+        const RenderTextureBarrier haze_in[] = {
+            {maps.hdr_color.get(), sampled},
+            {maps.hdr_hazed.get(), RenderTextureLayout::COLOR_WRITE},
+        };
+        list.barriers(graphics, haze_in, 2);
+        list.setFramebuffer(maps.hdr_hazed_fb.get());
+        list.setViewports(RenderViewport(0, 0, float(surface.width), float(surface.height)));
+        list.setScissors(RenderRect(sc_x0, sc_y0, sc_x1, sc_y1));
+        list.setGraphicsPipelineLayout(maps.hdr_haze_layout.get());
+        list.setPipeline(maps.hdr_haze_pipeline.get());
+        list.setGraphicsDescriptorSet(maps.hdr_haze_set.get(), 0);
+        list.setGraphicsPushConstants(0, &pc, 0, sizeof pc);
+        list.drawInstanced(3, 1, 0, 0);
+        list.setFramebuffer(nullptr);
+    }
+
+    // ---- LAYER 7 PASS 3B: 5-MIP KARIS-AVERAGED HDR BLOOM PYRAMID (THRESHOLD STRICTLY > 1.00!) ----
+    const bool run_bloom = (eff_mode == 0 || eff_mode == 8);
+    if (run_bloom) {
+        const RenderTextureBarrier h_read(maps.hdr_hazed.get(), sampled);
+        list.barriers(graphics, &h_read, 1);
+        list.setGraphicsPipelineLayout(maps.bloom_layout.get());
+        list.setPipeline(maps.bloom_down_pipeline.get());
+        SunConstants bpc{};
+        for (uint32_t m = 0; m < SunMaps::kBloomMips; ++m) {
+            const RenderTextureBarrier bm_w(maps.bloom_mip[m].get(), RenderTextureLayout::COLOR_WRITE);
+            list.barriers(graphics, &bm_w, 1);
+            const uint32_t src_w = (m == 0) ? surface.width : maps.bloom_size[m - 1][0];
+            const uint32_t src_h = (m == 0) ? surface.height : maps.bloom_size[m - 1][1];
+            const uint32_t dst_w = maps.bloom_size[m][0];
+            const uint32_t dst_h = maps.bloom_size[m][1];
+            bpc.surface[0] = 1.0f / float(std::max(1u, src_w));
+            bpc.surface[1] = 1.0f / float(std::max(1u, src_h));
+            bpc.surface[2] = float(m);
+            bpc.surface[3] = 1.25f; // Strict HDR threshold (threshold - knee = 1.00 EXACT: 0 SDR diffuse bloom!)
+            bpc.transition[0] = 0.25f; // Soft knee
+            bpc.transition[1] = 1.0f;
+            bpc.transition[2] = 1.0f / float(std::max(1u, dst_w));
+            bpc.transition[3] = 1.0f / float(std::max(1u, dst_h));
+            list.setFramebuffer(maps.bloom_fb[m].get());
+            list.setViewports(RenderViewport(0, 0, float(dst_w), float(dst_h)));
+            list.setScissors(RenderRect(0, 0, int32_t(dst_w), int32_t(dst_h)));
+            list.setGraphicsDescriptorSet(maps.bloom_down_set[m].get(), 0);
+            list.setGraphicsPushConstants(0, &bpc, 0, sizeof bpc);
+            list.drawInstanced(3, 1, 0, 0);
+            list.setFramebuffer(nullptr);
+            const RenderTextureBarrier bm_r(maps.bloom_mip[m].get(), sampled);
+            list.barriers(graphics, &bm_r, 1);
+        }
+        // Progressive additive tent upsample: mip 4 -> 3 -> 2 -> 1 -> 0
+        list.setPipeline(maps.bloom_up_pipeline.get());
+        for (int m = int(SunMaps::kBloomMips) - 2; m >= 0; --m) {
+            const uint32_t src_w = maps.bloom_size[m + 1][0];
+            const uint32_t src_h = maps.bloom_size[m + 1][1];
+            const uint32_t dst_w = maps.bloom_size[m][0];
+            const uint32_t dst_h = maps.bloom_size[m][1];
+            const RenderTextureBarrier bm_w(maps.bloom_mip[m].get(), RenderTextureLayout::COLOR_WRITE);
+            list.barriers(graphics, &bm_w, 1);
+            bpc.surface[0] = 1.0f / float(std::max(1u, src_w));
+            bpc.surface[1] = 1.0f / float(std::max(1u, src_h));
+            bpc.transition[1] = 1.0f;
+            bpc.transition[2] = 1.0f / float(std::max(1u, dst_w));
+            bpc.transition[3] = 1.0f / float(std::max(1u, dst_h));
+            list.setFramebuffer(maps.bloom_fb[m].get());
+            list.setViewports(RenderViewport(0, 0, float(dst_w), float(dst_h)));
+            list.setScissors(RenderRect(0, 0, int32_t(dst_w), int32_t(dst_h)));
+            list.setGraphicsDescriptorSet(maps.bloom_up_set[m].get(), 0);
+            list.setGraphicsPushConstants(0, &bpc, 0, sizeof bpc);
+            list.drawInstanced(3, 1, 0, 0);
+            list.setFramebuffer(nullptr);
+            const RenderTextureBarrier bm_r(maps.bloom_mip[m].get(), sampled);
+            list.barriers(graphics, &bm_r, 1);
+        }
+    } else {
+        const RenderTextureBarrier h_read[] = {
+            {maps.hdr_hazed.get(), sampled},
+            {maps.bloom_mip[0].get(), sampled},
+        };
+        list.barriers(graphics, h_read, 2);
+    }
+
+    // ---- LAYER 7 PASS 3C: LINEAR AgX FILMIC TONEMAP + EXACT sRGB ENCODE -> s.color (BIT-EXACT HUD AFTER!) ----
+    {
+        const RenderTextureBarrier tm_in(color, RenderTextureLayout::COLOR_WRITE);
+        list.barriers(graphics, &tm_in, 1);
+        list.setFramebuffer(maps.scene_framebuffer.get());
+        list.setViewports(RenderViewport(0, 0, float(surface.width), float(surface.height)));
+        list.setScissors(RenderRect(sc_x0, sc_y0, sc_x1, sc_y1));
+        list.setGraphicsPipelineLayout(maps.hdr_tonemap_layout.get());
+        list.setPipeline(maps.hdr_tonemap_pipeline.get());
+        list.setGraphicsDescriptorSet(maps.hdr_tonemap_set.get(), 0);
+        list.setGraphicsPushConstants(0, &pc, 0, sizeof pc);
+        list.drawInstanced(3, 1, 0, 0);
+        list.setFramebuffer(nullptr);
+    }
 
     const auto drawn = ++maps.resolved;
     const double cpu_ms = static_cast<double>(platform_time_us() - t_start_us) * 0.001;
@@ -4417,6 +4769,7 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
         g_shadow_lab_stats.height = surface.height;
         g_shadow_lab_stats.resolution = res;
         g_shadow_lab_stats.debug_mode = eff_mode;
+        g_shadow_lab_stats.deferred_fx_draws = hdr_fx_draws;
         g_shadow_lab_stats.is_day = is_day;
         g_shadow_lab_stats.cut_invalidated = cut_invalidated;
         g_shadow_lab_stats.far_updated = update_far;
@@ -6493,15 +6846,16 @@ void on_viewport_finish(const Packet &vp_pkt) {
         else ++g_r.revert_frames;
     }
 
-    // Step 3: Drain deferred PASS_PARTICLE & PASS_FLARE strictly AFTER Opaque PBR Composite!
-    const uint32_t fx_draws = flush_deferred_fx();
+    // Step 3: Drain any remaining deferred FX targeting secondary/non-HDR buffers (main-viewport FX
+    // already rendered directly into R16G16B16A16_FLOAT hdr_color inside draw_sun_cascades!).
+    const uint32_t rem_fx_draws = flush_deferred_fx();
 
     {
         std::lock_guard<std::mutex> lk(g_shadow_lab_mtx);
         g_shadow_lab_stats.pbr_executed_last = pbr_executed;
         g_shadow_lab_stats.pbr_frames = g_r.pbr_frames;
         g_shadow_lab_stats.revert_frames = g_r.revert_frames;
-        g_shadow_lab_stats.deferred_fx_draws = fx_draws;
+        g_shadow_lab_stats.deferred_fx_draws = pbr_executed ? (g_shadow_lab_stats.deferred_fx_draws + rem_fx_draws) : rem_fx_draws;
         g_shadow_lab_stats.opaque_casters_last = caster_cnt;
         for (size_t i = 0; i < static_cast<size_t>(RenderPassTag::PASS_COUNT); ++i)
             g_shadow_lab_stats.pass_counts[i] = g_r.pass_counts[i];
@@ -9388,7 +9742,7 @@ bool toggle_look() {
 }
 
 void shadow_debug_set(int mode) {
-    g_shadow_debug_mode.store(std::clamp(mode, 0, 8), std::memory_order_relaxed);
+    g_shadow_debug_mode.store(std::clamp(mode, 0, 10), std::memory_order_relaxed);
 }
 int shadow_debug_get() {
     return g_shadow_debug_mode.load(std::memory_order_relaxed);

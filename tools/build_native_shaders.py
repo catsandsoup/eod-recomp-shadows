@@ -20,7 +20,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "runtime", "render", "native_shaders.hlsl")
 OUT = os.path.join(ROOT, "runtime", "render", "native_shaders_spv.inc")
 
-ENTRIES = [("vs_main", "vs"), ("ps_main", "ps"), ("vs_static_queue", "vs")]
+ENTRIES = [("vs_main", "vs"), ("ps_main", "ps"), ("ps_hdr_fx", "ps"), ("vs_static_queue", "vs")]
 # stage R6: the Modern look, its own file so the Classic SPIR-V never changes with it
 MODERN_SRC = os.path.join(ROOT, "runtime", "render", "native_modern.hlsl")
 MODERN_OUT = os.path.join(ROOT, "runtime", "render", "native_modern_spv.inc")
@@ -53,6 +53,10 @@ SUN_ENTRIES = [
     ("vs_sun_receiver", "vs"),
     ("ps_sun_receiver", "ps"),
     ("ps_sun_composite", "ps"),
+    ("ps_hdr_haze", "ps"),
+    ("ps_bloom_downsample", "ps"),
+    ("ps_bloom_upsample", "ps"),
+    ("ps_hdr_tonemap", "ps"),
 ]
 MENU_SRC = os.path.join(ROOT, "runtime", "render", "menu_model.hlsl")
 MENU_OUT = os.path.join(ROOT, "runtime", "render", "menu_model_spv.inc")

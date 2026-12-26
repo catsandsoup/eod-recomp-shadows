@@ -27,6 +27,7 @@
 #endif
 
 #include "../tools/editor/third_party/nlohmann/json.hpp"
+#include "../runtime/render/native_renderer.h"
 #include "../src/battle_driver.h"
 #include "../src/battle_layout.h"
 #include "../src/live_link.h"
@@ -58,6 +59,13 @@ namespace motion_watch {
 const Car &car(uint32_t) { static const Car none; return none; }
 const Clock &clock() { static const Clock none; return none; }
 void reset() {}
+}
+namespace native {
+static int g_test_shadow_debug = 0;
+void shadow_debug_set(int mode) { g_test_shadow_debug = mode; }
+int shadow_debug_get() { return g_test_shadow_debug; }
+void shadow_sun_set(bool, const float *) {}
+ShadowLabStats shadow_lab_stats() { ShadowLabStats s{}; s.debug_mode = g_test_shadow_debug; return s; }
 }
 extern "C" uint32_t ee_read32_slow(uint32_t) { std::abort(); }
 extern "C" uint8_t ee_read8_slow(uint32_t) { std::abort(); }

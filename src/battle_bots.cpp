@@ -686,6 +686,38 @@ extern "C" void f_001116E0(void) {
     if (std::exchange(pending_field, false)) mod_cars::assign_field(description);
     if (netplay_hooks::event_active && netplay_hooks::event_active()) netplay_hooks::roster_pre(description);
     keep_eve_field(description);
+    {
+        const auto &ai_cars = session_ai_car_overrides();
+        if (!ai_cars.empty() && ram_object(description, battle_layout::setup_off(0x9A8))) {
+            using namespace decomp_battle;
+            const uint32_t count = std::min<uint32_t>(ee_r32(description + kDescOffCarCount), battle_layout::kCapacity);
+            const uint32_t humans = std::min<uint32_t>(ee_r32(kHumanCount), 4u);
+            std::vector<uint32_t> human_driver_ids;
+            human_driver_ids.reserve(humans);
+            for (uint32_t h = 0; h < humans; ++h) {
+                human_driver_ids.push_back(ee_r32(kHumanTable + h * kRecordStride + 4));
+            }
+            size_t ai_idx = 0;
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t rec = description + kDescOffRecords + i * kCarRecordStride;
+                const uint32_t type = ee_r32(rec + kCarOffType);
+                const uint32_t drv_id = ee_r32(rec + kCarOffDriverId);
+                if (type == kCarTypeHuman ||
+                    std::find(human_driver_ids.begin(), human_driver_ids.end(), drv_id) != human_driver_ids.end()) {
+                    continue;
+                }
+                if (type == kCarTypeGhost || type == kCarTypePaceCar || type == kCarTypeWrecker || type == kCarTypeTrailer) {
+                    continue;
+                }
+                const std::string &model_name = ai_cars[ai_idx % ai_cars.size()];
+                uint32_t veh_id = 0;
+                if (session_resolve_vehicle_id(model_name, static_cast<int>(ai_idx), veh_id)) {
+                    ee_w32(rec + kCarOffVehicleId, veh_id);
+                }
+                ++ai_idx;
+            }
+        }
+    }
     eod_battle_001116E0();
     name_repeated_drivers(description);
     if (netplay_hooks::event_active && netplay_hooks::event_active()) netplay_hooks::roster_post(description);

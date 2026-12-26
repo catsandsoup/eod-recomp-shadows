@@ -20,6 +20,7 @@
 #endif
 
 #include "../runtime/core/host_file.h"
+#include "../runtime/render/native_renderer.h"
 #include "../tools/editor/third_party/nlohmann/json.hpp"
 #include "live_link.h"
 #include "battle_layout.h"
@@ -33,6 +34,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -41,8 +43,10 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -174,8 +178,8 @@ uint32_t resolve_car(uint32_t slot) {
 int find_body_index(uint32_t car, uint32_t hint_slot) {
     if (!valid_ram(car, kCarSize)) return -1;
     const uint32_t bcount = ee_r32(kAddrCarCountPhys);
-    if (!bcount || bcount > battle_layout::kMaxCars) return -1;
-    const uint32_t ecount = std::min<uint32_t>(ee_r32(kAddrEntityCount), 20u);
+    if (!bcount || bcount > battle_layout::kMaxCars * 2u) return -1;
+    const uint32_t ecount = std::min<uint32_t>(ee_r32(kAddrEntityCount), battle_layout::kMaxCars * 2u);
     for (uint32_t i = 0; i < ecount; ++i) {
         if (ee_r32(kAddrEntityList + i * 4u) == car) return static_cast<int>(i);
     }
@@ -200,13 +204,25 @@ void fallback_repair_car(uint32_t car) {
     }
 }
 
-void zero_wheel_set(uint32_t body_idx) {
+void zero_wheel_set(uint32_t body_idx, const float new_pos[3]) {
     const uint32_t base = ee_r32(kAddrWheelArray);
     if (!base) return;
     const uint32_t w = base + body_idx * 0x1F0u;
     if (!valid_ram(w, 0x1F0u)) return;
     for (uint32_t off : {0x00u, 0x20u, 0x30u, 0x90u, 0xA0u, 0xB0u, 0xC0u}) {
         for (uint32_t lane = 0; lane < 4u; ++lane) wf(w + off + lane * 4u, 0.0f);
+    }
+    // Reset each wheel's remembered ground plane (same as netplay_car::lift_wheels) so
+    // teleporting to lower ground never triggers a huge underground depenetration launch.
+    if (new_pos) {
+        for (uint32_t i = 0; i < 4u; ++i) {
+            wf(w + 0x110u + 0x10u * i + 0u, 0.0f);
+            wf(w + 0x110u + 0x10u * i + 4u, 1.0f);
+            wf(w + 0x110u + 0x10u * i + 8u, 0.0f);
+            wf(w + 0x150u + 0x10u * i + 0u, new_pos[0]);
+            wf(w + 0x150u + 0x10u * i + 4u, new_pos[1] - 100.0f);
+            wf(w + 0x150u + 0x10u * i + 8u, new_pos[2]);
+        }
     }
 }
 
@@ -226,9 +242,72 @@ void make_yaw_rot(float yaw, float rot[9]) {
     rot[6] = s;    rot[7] = 0.0f; rot[8] = c;
 }
 
+// Composes Ry(yaw) * Rx(pitch) * Rz(roll) and stores the 3 basis axes (right, up, forward)
+// as rows of `rot[9]`, matching make_yaw_rot when pitch == 0 and roll == 0.
+void make_ypr_rot(float yaw, float pitch, float roll, float rot[9]) {
+    const float cy = std::cos(yaw), sy = std::sin(yaw);
+    const float cp = std::cos(pitch), sp = std::sin(pitch);
+    const float cr = std::cos(roll), sr = std::sin(roll);
+    // R = Ry(yaw) * Rx(pitch) * Rz(roll) acting on column vectors e_x, e_y, e_z:
+    // Rx(p)*Rz(r) columns:
+    //   c0 = (cr, sr*cp, sr*sp)
+    //   c1 = (-sr, cr*cp, cr*sp)
+    //   c2 = (0, -sp, cp)  -- wait: check sign of pitch!
+    // With +pitch pitching nose (+Z) UP (+Y):
+    //   Rx(p) * (0, 1, 0) = (0, cp, -sp)
+    //   Rx(p) * (0, 0, 1) = (0, sp, cp)
+    // Apply Rz(r) first: e_x=(cr, sr, 0), e_y=(-sr, cr, 0), e_z=(0, 0, 1).
+    // Apply Rx(p): (x, y, z) -> (x, y*cp + z*sp, -y*sp + z*cp).
+    // Apply Ry(y): (x, y, z) -> (x*cy + z*sy, y, -x*sy + z*cy).
+    auto transform_axis = [&](float ax, float ay, float az, float out[3]) {
+        // Rz(roll)
+        const float x1 = ax * cr - ay * sr;
+        const float y1 = ax * sr + ay * cr;
+        const float z1 = az;
+        // Rx(pitch)
+        const float x2 = x1;
+        const float y2 = y1 * cp + z1 * sp;
+        const float z2 = -y1 * sp + z1 * cp;
+        // Ry(yaw)
+        out[0] = x2 * cy + z2 * sy;
+        out[1] = y2;
+        out[2] = -x2 * sy + z2 * cy;
+    };
+    transform_axis(1.0f, 0.0f, 0.0f, &rot[0]); // right
+    transform_axis(0.0f, 1.0f, 0.0f, &rot[3]); // up
+    transform_axis(0.0f, 0.0f, 1.0f, &rot[6]); // forward
+}
+
 void apply_car_pose(uint32_t slot, uint32_t car, const float pose_4x3[12],
                     const float vel[3], const float angvel[3],
-                    const eod::live_link::GuestOps &ops) {
+                    const eod::live_link::GuestOps &ops, bool zero_controls = false) {
+    // Capture previous chassis pose so we can rigidly transport cached world wheel hubs.
+    float old_pose[12] = {};
+    bool old_pose_valid = true;
+    for (int i = 0; i < 12; ++i) {
+        old_pose[i] = rf(car + kCarPose + static_cast<uint32_t>(i) * 4u);
+        if (!std::isfinite(old_pose[i])) old_pose_valid = false;
+    }
+    const float old_r_len = std::hypot(old_pose[0], old_pose[1], old_pose[2]);
+    if (old_pose_valid && old_r_len > 0.5f && old_r_len < 1.5f) {
+        for (uint32_t wi = 0; wi < 4u; ++wi) {
+            const uint32_t wbase = car + 0x1A00u + wi * 0x54u;
+            if ((ee_r32(wbase + 0x50u) & 0x80u) != 0u) continue;
+            const float wx = rf(wbase + 0x2Cu), wy = rf(wbase + 0x30u), wz = rf(wbase + 0x34u);
+            if (!std::isfinite(wx) || !std::isfinite(wy) || !std::isfinite(wz)) continue;
+            const float rel[3] = {wx - old_pose[9], wy - old_pose[10], wz - old_pose[11]};
+            if (std::hypot(rel[0], rel[1], rel[2]) < 8.0f) {
+                const float lx = rel[0] * old_pose[0] + rel[1] * old_pose[1] + rel[2] * old_pose[2];
+                const float ly = rel[0] * old_pose[3] + rel[1] * old_pose[4] + rel[2] * old_pose[5];
+                const float lz = rel[0] * old_pose[6] + rel[1] * old_pose[7] + rel[2] * old_pose[8];
+                wf(wbase + 0x2Cu, pose_4x3[9]  + lx * pose_4x3[0] + ly * pose_4x3[3] + lz * pose_4x3[6]);
+                wf(wbase + 0x30u, pose_4x3[10] + lx * pose_4x3[1] + ly * pose_4x3[4] + lz * pose_4x3[7]);
+                wf(wbase + 0x34u, pose_4x3[11] + lx * pose_4x3[2] + ly * pose_4x3[5] + lz * pose_4x3[8]);
+            }
+            wf(wbase + 0x0Cu, 0.0f); // clear suspension travel compression delta
+        }
+    }
+
     const int body_idx = find_body_index(car, slot);
     if (body_idx >= 0) {
         const uint32_t bodies = ee_r32(kAddrBodyArray);
@@ -251,12 +330,22 @@ void apply_car_pose(uint32_t slot, uint32_t car, const float pose_4x3[12],
                 wf(B + 0xA0u + static_cast<uint32_t>(i) * 4u, 0.0f);
             }
         }
-        zero_wheel_set(static_cast<uint32_t>(body_idx));
+        zero_wheel_set(static_cast<uint32_t>(body_idx), &pose_4x3[9]);
     }
-    for (int i = 0; i < 12; ++i) wf(car + kCarPose + static_cast<uint32_t>(i) * 4u, pose_4x3[i]);
+    for (int i = 0; i < 12; ++i) {
+        wf(car + 0x34u + static_cast<uint32_t>(i) * 4u, pose_4x3[i]);
+        wf(car + kCarPose + static_cast<uint32_t>(i) * 4u, pose_4x3[i]);
+    }
     for (int i = 0; i < 3; ++i) {
         wf(car + kCarVel + static_cast<uint32_t>(i) * 4u, vel[i]);
         wf(car + kCarAngVel + static_cast<uint32_t>(i) * 4u, angvel[i]);
+    }
+    if (zero_controls) {
+        wf(car + netplay_car::kSteer, 0.0f);
+        wf(car + netplay_car::kGas, 0.0f);
+        wf(car + netplay_car::kBrake, 0.0f);
+        wf(car + netplay_car::kHandbrake, 0.0f);
+        clear_recovery_timers(slot);
     }
     if (ops.set_car_pose) ops.set_car_pose(car, pose_4x3);
 }
@@ -299,6 +388,18 @@ struct LiveLinkServer {
     bool pause_hold = false;
     int step_remaining = 0;
     std::shared_ptr<PendingReq> step_pending;
+
+    // EE-thread-only puppet freeze/hide state (auto-cleared on track/world change)
+    struct PuppetHold {
+        bool frozen = false;
+        bool hidden = false;
+        float pose[12] = {};
+        bool has_saved_pose = false;
+        float saved_pose[12] = {};
+    };
+    std::map<uint32_t, PuppetHold> puppet_slots;
+    uint64_t puppet_track_gen = 0;
+    uint32_t puppet_car0 = 0;
 };
 
 LiveLinkServer &server() {
@@ -725,11 +826,80 @@ void execute_on_ee(const std::shared_ptr<PendingReq> &pr) {
         for (int i = 0; i < 12; ++i) pose[i] = rf(car + kCarPose + static_cast<uint32_t>(i) * 4u);
 
         bool teleported = false;
+        bool auto_snap_ground = false;
         float new_pos[3] = {};
-        if (read_vec3(req, "pos", new_pos)) {
+        bool has_explicit_y = false;
+        if (req.contains("on_top_of_slot") && (req["on_top_of_slot"].is_number_integer() || req["on_top_of_slot"].is_number_unsigned())) {
+            const uint32_t base_slot = read_u32_field(req, "on_top_of_slot", 0u);
+            const uint32_t base_car = resolve_car(base_slot);
+            if (!base_car) {
+                finish_req(pr, make_err_reply(req, "No active car at on_top_of_slot"));
+                return;
+            }
+            const float y_off = (req.contains("y_offset") && req["y_offset"].is_number())
+                                    ? req["y_offset"].get<float>()
+                                    : 2.2f;
+            pose[9]  = rf(base_car + kCarPose + 36u);
+            pose[10] = rf(base_car + kCarPose + 40u) + y_off;
+            pose[11] = rf(base_car + kCarPose + 44u);
+            teleported = true;
+            has_explicit_y = true;
+        } else if (read_vec3(req, "pos", new_pos)) {
             pose[9] = new_pos[0]; pose[10] = new_pos[1]; pose[11] = new_pos[2];
             teleported = true;
+            has_explicit_y = true;
+        } else if (req.contains("pos") && req["pos"].is_array() && req["pos"].size() == 2 &&
+                   req["pos"][0].is_number() && req["pos"][1].is_number()) {
+            const float px = req["pos"][0].get<float>(), pz = req["pos"][1].get<float>();
+            if (std::isfinite(px) && std::isfinite(pz)) {
+                pose[9] = px; pose[11] = pz;
+                teleported = true;
+                auto_snap_ground = true;
+            }
         }
+
+        const bool want_snap = read_boolish(req, "snap_ground", auto_snap_ground);
+        if (want_snap) {
+            const bool has_roof_y = req.contains("roof_y") && req["roof_y"].is_number() && std::isfinite(req["roof_y"].get<float>());
+            const float y_off = (req.contains("y_offset") && req["y_offset"].is_number() && std::isfinite(req["y_offset"].get<float>()))
+                                    ? req["y_offset"].get<float>()
+                                    : 0.50f;
+            float gy = pose[10];
+            bool got_ground = false;
+            if (const eod::core::TrackWorld *w = eod::engine::active_track()) {
+                const float from_y = has_roof_y ? (req["roof_y"].get<float>() - 0.5f)
+                                                : (has_explicit_y ? (pose[10] + 5.0f) : FLT_MAX);
+                if (auto h = eod::core::ground_height(*w, pose[9], pose[11], from_y)) {
+                    gy = *h;
+                    got_ground = true;
+                } else if (!has_roof_y) {
+                    if (auto h2 = eod::core::ground_height(*w, pose[9], pose[11], FLT_MAX)) {
+                        gy = *h2;
+                        got_ground = true;
+                    }
+                }
+            }
+            if (!got_ground && ops.ground_snap_y) {
+                float snap_y = gy;
+                if (ops.ground_snap_y(pose[9], pose[11], snap_y)) {
+                    gy = snap_y;
+                    got_ground = true;
+                }
+            }
+            if (got_ground) {
+                pose[10] = gy + y_off;
+                teleported = true;
+            }
+        }
+
+        constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+        const bool has_yaw = (req.contains("yaw") && req["yaw"].is_number()) ||
+                             (req.contains("yaw_deg") && req["yaw_deg"].is_number());
+        const bool has_pitch = (req.contains("pitch") && req["pitch"].is_number()) ||
+                               (req.contains("pitch_deg") && req["pitch_deg"].is_number());
+        const bool has_roll = (req.contains("roll") && req["roll"].is_number()) ||
+                              (req.contains("roll_deg") && req["roll_deg"].is_number());
+
         if (req.contains("rot") && req["rot"].is_array() && req["rot"].size() == 9) {
             bool rot_ok = true;
             float rot[9] = {};
@@ -741,10 +911,20 @@ void execute_on_ee(const std::shared_ptr<PendingReq> &pr) {
                 std::memcpy(pose, rot, sizeof(rot));
                 teleported = true;
             }
-        } else if (req.contains("yaw") && req["yaw"].is_number()) {
-            const float yaw = req["yaw"].get<float>();
-            if (std::isfinite(yaw)) {
-                make_yaw_rot(yaw, pose);
+        } else if (has_yaw || has_pitch || has_roll) {
+            const float cur_fx = pose[6], cur_fz = pose[8];
+            const float cur_yaw = (std::hypot(cur_fx, cur_fz) > 1e-4f) ? std::atan2(cur_fx, cur_fz) : 0.0f;
+            float yaw = cur_yaw;
+            if (req.contains("yaw_deg") && req["yaw_deg"].is_number()) yaw = req["yaw_deg"].get<float>() * kDegToRad;
+            else if (req.contains("yaw") && req["yaw"].is_number()) yaw = req["yaw"].get<float>();
+            float pitch = 0.0f;
+            if (req.contains("pitch_deg") && req["pitch_deg"].is_number()) pitch = req["pitch_deg"].get<float>() * kDegToRad;
+            else if (req.contains("pitch") && req["pitch"].is_number()) pitch = req["pitch"].get<float>();
+            float roll = 0.0f;
+            if (req.contains("roll_deg") && req["roll_deg"].is_number()) roll = req["roll_deg"].get<float>() * kDegToRad;
+            else if (req.contains("roll") && req["roll"].is_number()) roll = req["roll"].get<float>();
+            if (std::isfinite(yaw) && std::isfinite(pitch) && std::isfinite(roll)) {
+                make_ypr_rot(yaw, pitch, roll, pose);
                 teleported = true;
             }
         } else if (read_boolish(req, "upright", false)) {
@@ -755,17 +935,241 @@ void execute_on_ee(const std::shared_ptr<PendingReq> &pr) {
 
         float vel[3] = {rf(car + kCarVel), rf(car + kCarVel + 4u), rf(car + kCarVel + 8u)};
         float angvel[3] = {rf(car + kCarAngVel), rf(car + kCarAngVel + 4u), rf(car + kCarAngVel + 8u)};
-        if (read_boolish(req, "zero_vel", teleported)) {
+        const bool do_zero = read_boolish(req, "zero_vel", teleported);
+        if (do_zero) {
             vel[0] = vel[1] = vel[2] = 0.0f;
             angvel[0] = angvel[1] = angvel[2] = 0.0f;
         }
         read_vec3(req, "vel", vel);
         read_vec3(req, "angvel", angvel);
 
-        apply_car_pose(slot, car, pose, vel, angvel, ops);
+        apply_car_pose(slot, car, pose, vel, angvel, ops, do_zero);
+        if (auto it = srv.puppet_slots.find(slot); it != srv.puppet_slots.end()) {
+            std::memcpy(it->second.pose, pose, sizeof(pose));
+        }
+        if (req.contains("freeze")) {
+            const bool fz = read_boolish(req, "freeze", false);
+            if (fz) {
+                auto &h = srv.puppet_slots[slot];
+                h.frozen = true;
+                std::memcpy(h.pose, pose, sizeof(pose));
+                netplay_car::set_puppet(car, true);
+                srv.puppet_track_gen = eod::engine::active_generation();
+                srv.puppet_car0 = resolve_car(0u);
+            } else if (auto it = srv.puppet_slots.find(slot); it != srv.puppet_slots.end()) {
+                it->second.frozen = false;
+                if (!it->second.hidden) {
+                    netplay_car::set_puppet(car, false);
+                    srv.puppet_slots.erase(it);
+                }
+            }
+        }
         Json r = make_base_reply(req, true);
         r["slot"] = slot;
         r["pos"] = {pose[9], pose[10], pose[11]};
+        r["up"] = {pose[3], pose[4], pose[5]};
+        r["fwd"] = {pose[6], pose[7], pose[8]};
+        finish_req(pr, std::move(r));
+        return;
+    }
+
+    if (cmd == "car.puppet") {
+        const uint32_t n = g_ram ? std::min<uint32_t>(ee_r32(kAddrCarCountPhys), battle_layout::kMaxCars) : 0u;
+        const float zero[3] = {0.0f, 0.0f, 0.0f};
+        auto read_pose_of = [](uint32_t car, float out[12]) {
+            for (int i = 0; i < 12; ++i) out[i] = rf(car + kCarPose + static_cast<uint32_t>(i) * 4u);
+        };
+        auto unhide_slot = [&](uint32_t s) {
+            auto it = srv.puppet_slots.find(s);
+            if (it == srv.puppet_slots.end() || !it->second.hidden) return;
+            it->second.hidden = false;
+            if (const uint32_t car = resolve_car(s)) {
+                if (it->second.has_saved_pose) {
+                    apply_car_pose(s, car, it->second.saved_pose, zero, zero, ops, true);
+                    std::memcpy(it->second.pose, it->second.saved_pose, sizeof(it->second.pose));
+                }
+                if (!it->second.frozen) {
+                    netplay_car::set_puppet(car, false);
+                    srv.puppet_slots.erase(it);
+                }
+            }
+        };
+        if (read_boolish(req, "clear_all", false)) {
+            std::vector<uint32_t> all;
+            for (const auto &kv : srv.puppet_slots) all.push_back(kv.first);
+            for (uint32_t s : all) {
+                unhide_slot(s);
+                if (const uint32_t car = resolve_car(s)) netplay_car::set_puppet(car, false);
+            }
+            srv.puppet_slots.clear();
+        }
+        if (req.contains("unfreeze_slots") && req["unfreeze_slots"].is_array()) {
+            for (const auto &v : req["unfreeze_slots"]) {
+                if (!v.is_number_integer() && !v.is_number_unsigned()) continue;
+                const uint32_t s = v.get<uint32_t>();
+                if (auto it = srv.puppet_slots.find(s); it != srv.puppet_slots.end()) {
+                    it->second.frozen = false;
+                    if (!it->second.hidden) {
+                        if (const uint32_t car = resolve_car(s)) netplay_car::set_puppet(car, false);
+                        srv.puppet_slots.erase(it);
+                    }
+                }
+            }
+        }
+        if (req.contains("freeze_slots") && req["freeze_slots"].is_array()) {
+            for (const auto &v : req["freeze_slots"]) {
+                if (!v.is_number_integer() && !v.is_number_unsigned()) continue;
+                const uint32_t s = v.get<uint32_t>();
+                const uint32_t car = resolve_car(s);
+                if (!car) continue;
+                auto &h = srv.puppet_slots[s];
+                if (!h.frozen) read_pose_of(car, h.pose);
+                h.frozen = true;
+                netplay_car::set_puppet(car, true);
+                apply_car_pose(s, car, h.pose, zero, zero, ops, true);
+            }
+        }
+        if (req.contains("isolate_slots") && req["isolate_slots"].is_array()) {
+            std::set<uint32_t> keep;
+            for (const auto &v : req["isolate_slots"]) {
+                if (v.is_number_integer() || v.is_number_unsigned()) keep.insert(v.get<uint32_t>());
+            }
+            const bool hide_others = read_boolish(req, "hide_others", true);
+            for (uint32_t s = 0; s < n; ++s) {
+                const uint32_t car = resolve_car(s);
+                if (!car) continue;
+                if (keep.count(s) != 0) {
+                    unhide_slot(s);
+                } else if (hide_others) {
+                    auto &h = srv.puppet_slots[s];
+                    if (!h.hidden) {
+                        read_pose_of(car, h.saved_pose);
+                        h.has_saved_pose = true;
+                        h.hidden = true;
+                    }
+                    float parked[12] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0.0f, -500.0f, 0.0f};
+                    netplay_car::set_puppet(car, true);
+                    apply_car_pose(s, car, parked, zero, zero, ops, true);
+                }
+            }
+        } else if (req.contains("hide_others") && !read_boolish(req, "hide_others", true)) {
+            std::vector<uint32_t> hidden_list;
+            for (const auto &kv : srv.puppet_slots) if (kv.second.hidden) hidden_list.push_back(kv.first);
+            for (uint32_t s : hidden_list) unhide_slot(s);
+        }
+        srv.puppet_track_gen = eod::engine::active_generation();
+        srv.puppet_car0 = resolve_car(0u);
+        Json frozen_arr = Json::array(), hidden_arr = Json::array();
+        for (const auto &kv : srv.puppet_slots) {
+            if (kv.second.frozen) frozen_arr.push_back(kv.first);
+            if (kv.second.hidden) hidden_arr.push_back(kv.first);
+        }
+        Json r = make_base_reply(req, true);
+        r["frozen_slots"] = std::move(frozen_arr);
+        r["hidden_slots"] = std::move(hidden_arr);
+        finish_req(pr, std::move(r));
+        return;
+    }
+
+    if (cmd == "car.dent") {
+        const uint32_t slot = read_u32_field(req, "slot", 0u);
+        const uint32_t car = resolve_car(slot);
+        if (!car) {
+            finish_req(pr, make_err_reply(req, "No active car at requested slot"));
+            return;
+        }
+        if (!ops.dent_car) {
+            finish_req(pr, make_err_reply(req, "Car dent bridge unavailable"));
+            return;
+        }
+        // Derive chassis local bounds from Bone.mvl rest points when available.
+        float min_b[3] = {-0.95f, 0.0f, -2.3f}, max_b[3] = {0.95f, 1.35f, 2.3f};
+        const uint32_t model = ee_r32(car + 0x25Cu);
+        const uint32_t bcnt = std::min<uint32_t>(ee_r32(car + 0x4B4u), 160u);
+        if (bcnt > 1u && valid_ram(model, 0x20u + bcnt * 0x34u)) {
+            bool any = false;
+            for (uint32_t i = 1u; i < bcnt; ++i) {
+                const uint32_t bp = model + 0x20u + i * 0x34u + 0x1Cu;
+                const float bx = rf(bp), by = rf(bp + 4u), bz = rf(bp + 8u);
+                if (!std::isfinite(bx) || !std::isfinite(by) || !std::isfinite(bz)) continue;
+                if (!any) {
+                    min_b[0] = max_b[0] = bx; min_b[1] = max_b[1] = by; min_b[2] = max_b[2] = bz;
+                    any = true;
+                } else {
+                    min_b[0] = std::min(min_b[0], bx); max_b[0] = std::max(max_b[0], bx);
+                    min_b[1] = std::min(min_b[1], by); max_b[1] = std::max(max_b[1], by);
+                    min_b[2] = std::min(min_b[2], bz); max_b[2] = std::max(max_b[2], bz);
+                }
+            }
+        }
+        const float mid_y = 0.5f * (min_b[1] + max_b[1]);
+        const float severity = std::clamp(read_float_field(req, "severity", 1.0f), 0.1f, 5.0f);
+        const int hits = std::clamp(read_int_field(req, "hits", 2), 1, 10);
+        const uint32_t surface = read_u32_field(req, "surface", 0x70u);
+        const float mag = 26000.0f * severity;
+
+        struct HitSpec { float pt[3]; float imp[3]; };
+        std::vector<HitSpec> specs;
+        float custom_pt[3] = {}, custom_imp[3] = {};
+        const bool has_pt = read_vec3(req, "point", custom_pt);
+        const bool has_imp = read_vec3(req, "impulse", custom_imp);
+        if (has_pt && has_imp) {
+            specs.push_back({{custom_pt[0], custom_pt[1], custom_pt[2]},
+                             {custom_imp[0], custom_imp[1], custom_imp[2]}});
+        } else {
+            const std::string zone = to_lower_ascii(read_string_field(req, "zone", "front"));
+            auto push_zone = [&](const std::string &z) {
+                HitSpec h{};
+                if (z == "rear" || z == "back") {
+                    h = {{0.0f, mid_y, min_b[2]}, {0.0f, 0.0f, mag}};
+                } else if (z == "left") {
+                    h = {{min_b[0], mid_y, 0.0f}, {mag, 0.0f, 0.0f}};
+                } else if (z == "right") {
+                    h = {{max_b[0], mid_y, 0.0f}, {-mag, 0.0f, 0.0f}};
+                } else if (z == "roof" || z == "top") {
+                    h = {{0.0f, max_b[1], 0.0f}, {0.0f, -mag, 0.0f}};
+                } else if (z == "tbone") {
+                    h = {{min_b[0], mid_y, 0.25f}, {mag * 1.25f, -mag * 0.2f, 0.0f}};
+                } else { // front
+                    h = {{0.0f, mid_y, max_b[2]}, {0.0f, 0.0f, -mag}};
+                }
+                if (has_pt) std::memcpy(h.pt, custom_pt, sizeof(custom_pt));
+                if (has_imp) std::memcpy(h.imp, custom_imp, sizeof(custom_imp));
+                specs.push_back(h);
+            };
+            if (zone == "all") {
+                for (const char *z : {"front", "rear", "left", "right", "roof"}) push_zone(z);
+            } else {
+                push_zone(zone);
+            }
+        }
+
+        int applied = 0;
+        for (int h = 0; h < hits; ++h) {
+            for (const auto &s : specs) {
+                if (ops.dent_car(car, s.pt, s.imp, surface)) ++applied;
+            }
+        }
+        const uint32_t detach_panels = read_u32_field(req, "detach_panels", 0u);
+        const uint32_t toss_wheels = read_u32_field(req, "toss_wheels", 0u);
+        if ((detach_panels != 0u || toss_wheels != 0u) && ops.set_car_parts) {
+            uint16_t panel_stages = 0u;
+            if (detach_panels <= 0xFFu) {
+                for (unsigned i = 0; i < 8u; ++i) {
+                    if (detach_panels & (1u << i)) panel_stages |= static_cast<uint16_t>(3u << (2u * i));
+                }
+            } else {
+                panel_stages = static_cast<uint16_t>(detach_panels & 0xFFFFu);
+            }
+            const int side = static_cast<int>(static_cast<int32_t>(ee_r32(car + 0x1C04u)));
+            ops.set_car_parts(car, panel_stages, static_cast<uint8_t>(toss_wheels & 0xFu), side);
+        }
+
+        Json r = make_base_reply(req, applied > 0 || detach_panels != 0u || toss_wheels != 0u);
+        r["slot"] = slot;
+        r["hits_applied"] = applied;
+        r["damage"] = rf(car + kCarDamage);
+        r["wrecked"] = (ee_r32(car + kCarWreck) != 0u);
         finish_req(pr, std::move(r));
         return;
     }
@@ -853,7 +1257,7 @@ void execute_on_ee(const std::shared_ptr<PendingReq> &pr) {
         make_yaw_rot(yaw, pose);
         pose[9] = px; pose[10] = py; pose[11] = pz;
         const float zero[3] = {0.0f, 0.0f, 0.0f};
-        apply_car_pose(slot, car, pose, zero, zero, ops);
+        apply_car_pose(slot, car, pose, zero, zero, ops, true);
 
         Json r = make_base_reply(req, true);
         r["slot"] = slot;
@@ -918,6 +1322,79 @@ void execute_on_ee(const std::shared_ptr<PendingReq> &pr) {
         }
         Json r = make_base_reply(req, true);
         r["pos"] = {rf(kAddrCamPos), rf(kAddrCamPos + 4u), rf(kAddrCamPos + 8u)};
+        finish_req(pr, std::move(r));
+        return;
+    }
+
+    if (cmd == "cam.look_at") {
+        if (!g_ram) {
+            finish_req(pr, make_err_reply(req, "Guest RAM not initialized"));
+            return;
+        }
+        float target[3] = {};
+        float car_yaw = 0.0f;
+        if (!read_vec3(req, "target", target)) {
+            const uint32_t slot = read_u32_field(req, "slot", 0u);
+            const uint32_t car = resolve_car(slot);
+            if (!car) {
+                finish_req(pr, make_err_reply(req, "No active car at requested slot for cam.look_at"));
+                return;
+            }
+            const float h_off = read_float_field(req, "height_offset", 0.9f);
+            target[0] = rf(car + kCarPose + 36u);
+            target[1] = rf(car + kCarPose + 40u) + h_off;
+            target[2] = rf(car + kCarPose + 44u);
+            const float fx = rf(car + kCarPose + 24u), fz = rf(car + kCarPose + 32u);
+            if (std::hypot(fx, fz) > 1e-4f) car_yaw = std::atan2(fx, fz);
+        }
+        float cam_pos[3] = {};
+        if (!read_vec3(req, "pos", cam_pos)) {
+            constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+            const bool rel_car = read_boolish(req, "relative_to_car", true);
+            const float az = read_float_field(req, "azimuth_deg", 35.0f) * kDegToRad + (rel_car ? car_yaw : 0.0f);
+            const float el = std::clamp(read_float_field(req, "elevation_deg", 18.0f), -80.0f, 80.0f) * kDegToRad;
+            const float dist = std::clamp(read_float_field(req, "distance", 7.5f), 0.5f, 200.0f);
+            cam_pos[0] = target[0] + dist * std::cos(el) * std::sin(az);
+            cam_pos[1] = target[1] + dist * std::sin(el);
+            cam_pos[2] = target[2] + dist * std::cos(el) * std::cos(az);
+        }
+        const float dx = target[0] - cam_pos[0], dy = target[1] - cam_pos[1], dz = target[2] - cam_pos[2];
+        const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (len < 1e-4f) {
+            finish_req(pr, make_err_reply(req, "cam.look_at pos and target coincide"));
+            return;
+        }
+        const float fx = dx / len, fy = dy / len, fz = dz / len;
+        const float yaw = std::atan2(fx, fz);
+        const float pitch = std::clamp(std::asin(std::clamp(fy, -0.999f, 0.999f)), -1.45f, 1.45f);
+        const bool enable_free = read_boolish(req, "freecam", true);
+        if (ops.set_live_ctrl) {
+            PieLiveControlUpdate u{};
+            u.has_free_cam = true;
+            u.free_cam = enable_free;
+            ops.set_live_ctrl(u);
+        }
+        if (ops.set_free_cam_pose) {
+            ops.set_free_cam_pose(cam_pos, &yaw, &pitch);
+        }
+        const float cy = std::cos(yaw), sy = std::sin(yaw);
+        const float cp = std::cos(pitch), sp = std::sin(pitch);
+        const float cam12[12] = {
+            cy, 0.0f, -sy,
+            -sy * sp, cp, -cy * sp,
+            sy * cp, sp, cy * cp,
+            cam_pos[0], cam_pos[1], cam_pos[2]
+        };
+        for (uint32_t i = 0; i < 12u; ++i) {
+            wf(kAddrCamRot + i * 4u, cam12[i]);
+            wf(0x004CD2F8u + i * 4u, cam12[i]);
+        }
+        Json r = make_base_reply(req, true);
+        r["pos"] = {cam_pos[0], cam_pos[1], cam_pos[2]};
+        r["target"] = {target[0], target[1], target[2]};
+        r["yaw"] = yaw;
+        r["pitch"] = pitch;
+        r["free_cam"] = enable_free;
         finish_req(pr, std::move(r));
         return;
     }
@@ -1740,6 +2217,823 @@ void execute_on_ee(const std::shared_ptr<PendingReq> &pr) {
         return;
     }
 
+    if (cmd == "shadow.debug") {
+        const int mode = read_int_field(req, "mode", 0);
+        native::shadow_debug_set(mode);
+        Json r = make_base_reply(req, true);
+        r["mode"] = native::shadow_debug_get();
+        finish_req(pr, std::move(r));
+        return;
+    }
+
+    if (cmd == "shadow.sun") {
+        const bool enabled = read_boolish(req, "enabled", true);
+        float dir[3] = {0.35f, -0.82f, -0.45f};
+        if (!read_vec3(req, "dir", dir)) {
+            const float az = (req.contains("azimuth_deg") && req["azimuth_deg"].is_number())
+                                 ? req["azimuth_deg"].get<float>() * 3.14159265f / 180.0f
+                                 : 0.65f;
+            const float el = (req.contains("elevation_deg") && req["elevation_deg"].is_number())
+                                 ? req["elevation_deg"].get<float>() * 3.14159265f / 180.0f
+                                 : 0.95f;
+            dir[0] = std::cos(el) * std::sin(az);
+            dir[1] = std::sin(el);
+            dir[2] = std::cos(el) * std::cos(az);
+        }
+        native::shadow_sun_set(enabled, dir);
+        Json r = make_base_reply(req, true);
+        r["enabled"] = enabled;
+        r["dir"] = {dir[0], dir[1], dir[2]};
+        finish_req(pr, std::move(r));
+        return;
+    }
+
+    if (cmd == "shadow.telemetry") {
+        const auto st = native::shadow_lab_stats();
+        Json r = make_base_reply(req, true);
+        r["passes"] = st.passes;
+        r["frame"] = st.frame;
+        r["width"] = st.width;
+        r["height"] = st.height;
+        r["resolution"] = st.resolution;
+        r["debug_mode"] = st.debug_mode;
+        r["is_day"] = st.is_day;
+        r["cut_invalidated"] = st.cut_invalidated;
+        r["far_updated"] = st.far_updated;
+        r["sun_dir"] = {st.sun_dir[0], st.sun_dir[1], st.sun_dir[2]};
+        r["opacity"] = st.opacity;
+        r["near_world"] = st.near_world;
+        r["near_queue"] = st.near_queue;
+        r["far_world"] = st.far_world;
+        r["far_queue"] = st.far_queue;
+        r["night_tower_count"] = st.night_tower_count;
+        r["suppressed_ps2_shadows"] = st.suppressed_ps2_shadows;
+        r["suppressed_fake_shadows"] = st.suppressed_fake_shadows;
+        r["cpu_ms"] = st.cpu_ms;
+        finish_req(pr, std::move(r));
+        return;
+    }
+
+    if (cmd == "shadow.flares") {
+        Json r = make_base_reply(req, true);
+        Json flares = Json::array();
+        const uint32_t kFlareArray = 0x003DBB48u;
+        const uint32_t kFlareCount = 0x003DBF68u;
+        if (g_ram) {
+            uint32_t fcnt = 0;
+            std::memcpy(&fcnt, g_ram + kFlareCount, 4);
+            fcnt = std::min(fcnt, 24u);
+            for (uint32_t i = 0; i < fcnt; ++i) {
+                float p[3] = {};
+                std::memcpy(p, g_ram + kFlareArray + i * 0x2Cu + 0x04u, 12);
+                if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) continue;
+                float gy = p[1];
+                if (ops.ground_snap_y) ops.ground_snap_y(p[0], p[2], gy);
+                flares.push_back({{"pos", {p[0], p[1], p[2]}}, {"ground_y", gy}});
+            }
+        }
+        r["flares"] = std::move(flares);
+        finish_req(pr, std::move(r));
+        return;
+    }
+
+    if (cmd == "session.freeroam") {
+        if (!ops.launch_freeroam) {
+            finish_req(pr, make_err_reply(req, "session.freeroam bridge unavailable"));
+            return;
+        }
+        const std::string track = read_string_field(req, "track", "");
+        if (track.empty()) {
+            finish_req(pr, make_err_reply(req, "Missing track for session.freeroam"));
+            return;
+        }
+        const std::string car = read_string_field(req, "car", "Hurricane");
+        const int ai = std::clamp(read_int_field(req, "ai", 0), 0, static_cast<int>(battle_layout::kMaxCars) - 1);
+        const std::string event = read_string_field(req, "event", "Battle");
+        std::vector<std::string> ai_cars;
+        if (req.contains("ai_cars")) {
+            if (req["ai_cars"].is_array()) {
+                for (const auto &v : req["ai_cars"]) {
+                    if (v.is_string() && !v.get<std::string>().empty()) ai_cars.push_back(v.get<std::string>());
+                }
+            } else if (req["ai_cars"].is_string()) {
+                const std::string s = req["ai_cars"].get<std::string>();
+                size_t p = 0;
+                while (p <= s.size()) {
+                    size_t c = s.find(',', p);
+                    if (c == std::string::npos) c = s.size();
+                    std::string tok = s.substr(p, c - p);
+                    while (!tok.empty() && std::isspace(static_cast<unsigned char>(tok.front()))) tok.erase(tok.begin());
+                    while (!tok.empty() && std::isspace(static_cast<unsigned char>(tok.back()))) tok.pop_back();
+                    if (!tok.empty()) ai_cars.push_back(std::move(tok));
+                    p = c + 1;
+                }
+            }
+        }
+        // Unpause & clear puppet holds / freecam so the current race can unwind cleanly.
+        if (srv.step_pending) {
+            finish_req(srv.step_pending, make_err_reply(srv.step_pending->req, "Interrupted by session.freeroam"));
+            srv.step_pending.reset();
+            srv.step_remaining = 0;
+        }
+        do_resume_sim(ops);
+        if (ops.set_live_ctrl) {
+            PieLiveControlUpdate u{};
+            u.has_free_cam = true;
+            u.free_cam = false;
+            ops.set_live_ctrl(u);
+        }
+        for (const auto &kv : srv.puppet_slots) {
+            if (const uint32_t c = resolve_car(kv.first)) netplay_car::set_puppet(c, false);
+        }
+        srv.puppet_slots.clear();
+
+        const bool ok = ops.launch_freeroam(track, car, ai, ai_cars, event);
+        Json r = make_base_reply(req, ok);
+        r["track"] = track;
+        r["car"] = car;
+        r["ai"] = ai;
+        r["ai_cars"] = ai_cars;
+        r["event"] = event;
+        if (!ok) r["error"] = "launch_freeroam failed";
+        finish_req(pr, std::move(r));
+        return;
+    }
+
+    if (cmd == "session.catalog") {
+        if (!ops.catalog_snapshot) {
+            finish_req(pr, make_err_reply(req, "session.catalog bridge unavailable"));
+            return;
+        }
+        std::vector<std::string> tracks, vehicles;
+        ops.catalog_snapshot(tracks, vehicles);
+        Json r = make_base_reply(req, true);
+        r["tracks"] = std::move(tracks);
+        r["vehicles"] = std::move(vehicles);
+        finish_req(pr, std::move(r));
+        return;
+    }
+
+    if (cmd == "track.landmarks") {
+        const int limit = std::clamp(read_int_field(req, "limit", 12), 1, 64);
+        std::set<std::string> want;
+        if (req.contains("kinds") && req["kinds"].is_array() && !req["kinds"].empty()) {
+            for (const auto &v : req["kinds"]) {
+                if (v.is_string()) want.insert(to_lower_ascii(v.get<std::string>()));
+            }
+        } else {
+            want = {"roofs", "water", "flares", "dark_pockets", "colored_walls", "props"};
+        }
+
+        const eod::core::TrackWorld *w = eod::engine::active_track();
+        constexpr uint32_t kSessionEventMaskAddr = battle_layout::kSetupGlobal + battle_layout::setup_off(0x990u) + 0x3Cu;
+        uint32_t event_mask = 0xFFFFFFFFu;
+        if (g_ram) {
+            const uint32_t m = ee_r32(kSessionEventMaskAddr);
+            if (m != 0u) event_mask = m;
+            else {
+                const uint32_t legacy = ee_r32(0x00495BE0u + 0x3Cu);
+                if (legacy != 0u) event_mask = legacy;
+            }
+        }
+
+        auto obj_vis = [&](uint32_t i) -> bool {
+            if (!w || i >= w->object_count()) return false;
+            if (!w->object_alive(i)) return false;
+            if (event_mask != 0xFFFFFFFFu && i < w->visibility_event_masks.size()) {
+                if ((w->visibility_event_masks[i] & event_mask) == 0u) return false;
+            }
+            return true;
+        };
+        auto xform_pt = [](const eod::core::Mat4 &m, const float p[3], float out[3]) {
+            out[0] = m.m[0] * p[0] + m.m[4] * p[1] + m.m[8]  * p[2] + m.m[12];
+            out[1] = m.m[1] * p[0] + m.m[5] * p[1] + m.m[9]  * p[2] + m.m[13];
+            out[2] = m.m[2] * p[0] + m.m[6] * p[1] + m.m[10] * p[2] + m.m[14];
+        };
+        auto aabb_json = [](const eod::assets::Aabb &b) -> Json {
+            return {{"min", {b.min[0], b.min[1], b.min[2]}}, {"max", {b.max[0], b.max[1], b.max[2]}}};
+        };
+
+        // Always collect flares first since both flares and dark_pockets use them.
+        struct FlareRec {
+            uint32_t index = 0;
+            float pole[3] = {};
+            float ground_y = 0.0f;
+        };
+        std::vector<FlareRec> flare_recs;
+        if (g_ram && (want.count("flares") || want.count("dark_pockets"))) {
+            const uint32_t kFlareArray = 0x003DBB48u;
+            const uint32_t kFlareCount = 0x003DBF68u;
+            uint32_t fcnt = 0;
+            std::memcpy(&fcnt, g_ram + kFlareCount, 4);
+            fcnt = std::min(fcnt, 24u);
+            for (uint32_t i = 0; i < fcnt; ++i) {
+                float p[3] = {};
+                std::memcpy(p, g_ram + kFlareArray + i * 0x2Cu + 0x04u, 12);
+                if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) continue;
+                float gy = p[1];
+                bool got = false;
+                if (w) {
+                    if (auto h = eod::core::ground_height(*w, p[0], p[2], p[1] + 2.0f)) {
+                        gy = *h;
+                        got = true;
+                    }
+                }
+                if (!got && ops.ground_snap_y) ops.ground_snap_y(p[0], p[2], gy);
+                flare_recs.push_back({i, {p[0], p[1], p[2]}, gy});
+            }
+        }
+
+        Json r = make_base_reply(req, true);
+        r["track"] = (w && w->loaded()) ? std::string(w->name()) : std::string();
+        r["event_mask"] = event_mask;
+
+        // 1. ROOFS (overhangs, covered bridges, barns, sheds, awnings above drivable floor)
+        if (want.count("roofs")) {
+            struct RoofCand {
+                std::string name;
+                float x, gy, z, roof_y, clearance, score;
+                eod::assets::Aabb aabb;
+                int support = 1;
+            };
+            std::vector<RoofCand> cands;
+            if (w && w->loaded()) {
+                const auto verts = w->file().get<eod::assets::Vertex>(eod::assets::Section::Vertices);
+                const auto indices = w->file().get<uint32_t>(eod::assets::Section::Indices);
+                const uint32_t nobj = w->object_count();
+                for (uint32_t i = 0; i < nobj; ++i) {
+                    if (!obj_vis(i)) continue;
+                    const auto &box = w->world_aabbs[i];
+                    const float wx = box.max[0] - box.min[0], wz = box.max[2] - box.min[2];
+                    if (wx < 1.5f || wz < 1.5f) continue;
+                    const uint32_t mid = w->model_ids[i];
+                    if (mid >= w->models.size()) continue;
+                    const auto &model = w->models[mid];
+                    const auto &M = w->world_matrices[i];
+                    std::string oname(w->object_name(i));
+                    if (oname.empty()) oname = std::string(w->str(model.name));
+                    std::set<std::pair<int, int>> tested_cells;
+
+                    for (uint32_t pi = 0; pi < model.part_count; ++pi) {
+                        const uint32_t part_idx = model.first_part + pi;
+                        if (part_idx >= w->mesh_parts.size()) break;
+                        const auto &part = w->mesh_parts[part_idx];
+                        if (part.material < w->materials.size() &&
+                            (w->materials[part.material].flags & eod::assets::MAT_WATER)) {
+                            continue;
+                        }
+                        const uint32_t tri_cnt = part.index_count / 3u;
+                        const uint32_t step = std::max<uint32_t>(1u, tri_cnt / 400u);
+                        for (uint32_t t = 0; t < tri_cnt; t += step) {
+                            const uint32_t i0 = part.base_vertex + indices[part.first_index + t * 3u + 0u];
+                            const uint32_t i1 = part.base_vertex + indices[part.first_index + t * 3u + 1u];
+                            const uint32_t i2 = part.base_vertex + indices[part.first_index + t * 3u + 2u];
+                            if (i0 >= verts.size() || i1 >= verts.size() || i2 >= verts.size()) continue;
+                            float v0[3], v1[3], v2[3];
+                            xform_pt(M, verts[i0].p, v0);
+                            xform_pt(M, verts[i1].p, v1);
+                            xform_pt(M, verts[i2].p, v2);
+                            const float e1x = v1[0] - v0[0], e1y = v1[1] - v0[1], e1z = v1[2] - v0[2];
+                            const float e2x = v2[0] - v0[0], e2y = v2[1] - v0[1], e2z = v2[2] - v0[2];
+                            const float nx = e1y * e2z - e1z * e2y;
+                            const float ny = e1z * e2x - e1x * e2z;
+                            const float nz = e1x * e2y - e1y * e2x;
+                            const float area2 = std::sqrt(nx * nx + ny * ny + nz * nz);
+                            if (area2 < 0.5f || std::fabs(ny) < 0.55f * area2) continue;
+                            const float cx = (v0[0] + v1[0] + v2[0]) / 3.0f;
+                            const float cy = (v0[1] + v1[1] + v2[1]) / 3.0f;
+                            const float cz = (v0[2] + v1[2] + v2[2]) / 3.0f;
+                            const std::pair<int, int> cell{static_cast<int>(std::floor(cx / 4.0f)),
+                                                           static_cast<int>(std::floor(cz / 4.0f))};
+                            if (!tested_cells.insert(cell).second) continue;
+
+                            eod::core::RayHit hit;
+                            if (!eod::core::raycast_collision(*w, {cx, cy - 0.5f, cz}, {0.0f, -1.0f, 0.0f}, 23.0f, hit)) {
+                                continue;
+                            }
+                            if (hit.normal.y < 0.75f) continue;
+                            const float gy = (cy - 0.5f) - hit.t;
+                            const float clearance = cy - gy;
+                            if (clearance < 1.8f || clearance > 22.0f) continue;
+                            // Prefer 2.5m..12m clearance & larger horizontal triangles
+                            const float ideal_bonus = (clearance >= 2.5f && clearance <= 14.0f) ? 2.0f : 1.0f;
+                            const float sc = area2 * ideal_bonus;
+                            cands.push_back({oname, cx, gy, cz, cy, clearance, sc, box, 1});
+                        }
+                    }
+                }
+            }
+            // Cluster by 8m in XZ
+            std::sort(cands.begin(), cands.end(), [](const RoofCand &a, const RoofCand &b) {
+                return a.score > b.score;
+            });
+            std::vector<RoofCand> clusters;
+            for (const auto &c : cands) {
+                bool merged = false;
+                for (auto &cl : clusters) {
+                    if (std::hypot(c.x - cl.x, c.z - cl.z) < 8.0f) {
+                        ++cl.support;
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged) clusters.push_back(c);
+            }
+            std::sort(clusters.begin(), clusters.end(), [](const RoofCand &a, const RoofCand &b) {
+                if (a.support != b.support) return a.support > b.support;
+                return a.score > b.score;
+            });
+            Json out = Json::array();
+            for (size_t i = 0; i < clusters.size() && static_cast<int>(i) < limit; ++i) {
+                const auto &c = clusters[i];
+                out.push_back({
+                    {"name", c.name},
+                    {"pos", {c.x, c.gy, c.z}},
+                    {"roof_y", c.roof_y},
+                    {"clearance", c.clearance},
+                    {"aabb", aabb_json(c.aabb)},
+                });
+            }
+            r["roofs"] = std::move(out);
+        }
+
+        // 2. WATER (cooked MAT_WATER meshes + live EE WaterSurface *(0x3DC134))
+        if (want.count("water")) {
+            struct WaterCand {
+                std::string name;
+                std::string source;
+                float x, gy, z, water_y, depth;
+                eod::assets::Aabb aabb;
+                float rank;
+            };
+            std::vector<WaterCand> wcands;
+            auto probe_water_box = [&](const std::string &name, const std::string &src,
+                                       const eod::assets::Aabb &box, float wy) {
+                bool found = false;
+                WaterCand best{};
+                best.rank = 1e9f;
+                const int grid = 5;
+                for (int ix = 0; ix < grid; ++ix) {
+                    for (int iz = 0; iz < grid; ++iz) {
+                        const float fx = (grid == 1) ? 0.5f : (static_cast<float>(ix) + 0.5f) / grid;
+                        const float fz = (grid == 1) ? 0.5f : (static_cast<float>(iz) + 0.5f) / grid;
+                        const float px = box.min[0] + (box.max[0] - box.min[0]) * fx;
+                        const float pz = box.min[2] + (box.max[2] - box.min[2]) * fz;
+                        float gy = wy;
+                        bool ok_g = false;
+                        if (w) {
+                            eod::core::RayHit hit;
+                            if (eod::core::raycast_collision(*w, {px, wy + 10.0f, pz}, {0.0f, -1.0f, 0.0f}, 40.0f, hit) &&
+                                hit.normal.y > 0.70f) {
+                                gy = (wy + 10.0f) - hit.t;
+                                ok_g = true;
+                            } else if (auto h = eod::core::ground_height(*w, px, pz, wy + 2.0f)) {
+                                gy = *h;
+                                ok_g = true;
+                            }
+                        }
+                        if (!ok_g && ops.ground_snap_y && ops.ground_snap_y(px, pz, gy)) ok_g = true;
+                        if (!ok_g || gy > wy + 0.25f) continue;
+                        const float depth = wy - gy;
+                        // Prefer drivable shallow-to-medium water (~0.45m deep)
+                        const float rank = std::fabs(depth - 0.45f) + (depth > 2.5f ? 50.0f : 0.0f);
+                        if (!found || rank < best.rank) {
+                            found = true;
+                            best = {name, src, px, gy, pz, wy, depth, box, rank};
+                        }
+                    }
+                }
+                if (found) wcands.push_back(std::move(best));
+            };
+
+            if (w && w->loaded()) {
+                const auto verts = w->file().get<eod::assets::Vertex>(eod::assets::Section::Vertices);
+                const auto indices = w->file().get<uint32_t>(eod::assets::Section::Indices);
+                for (uint32_t i = 0; i < w->object_count(); ++i) {
+                    if (!obj_vis(i)) continue;
+                    const uint32_t mid = w->model_ids[i];
+                    if (mid >= w->models.size()) continue;
+                    const auto &model = w->models[mid];
+                    const auto &M = w->world_matrices[i];
+                    std::string oname(w->object_name(i));
+                    if (oname.empty()) oname = std::string(w->str(model.name));
+                    for (uint32_t pi = 0; pi < model.part_count; ++pi) {
+                        const uint32_t part_idx = model.first_part + pi;
+                        if (part_idx >= w->mesh_parts.size()) break;
+                        const auto &part = w->mesh_parts[part_idx];
+                        if (part.material >= w->materials.size()) continue;
+                        const auto &mat = w->materials[part.material];
+                        if ((mat.flags & eod::assets::MAT_WATER) == 0u) continue;
+                        eod::assets::Aabb pbox{{FLT_MAX, FLT_MAX, FLT_MAX}, {-FLT_MAX, -FLT_MAX, -FLT_MAX}};
+                        double y_sum = 0.0;
+                        size_t y_cnt = 0;
+                        const uint32_t step = std::max<uint32_t>(1u, part.index_count / 600u);
+                        for (uint32_t k = 0; k < part.index_count; k += step) {
+                            const uint32_t vi = part.base_vertex + indices[part.first_index + k];
+                            if (vi >= verts.size()) continue;
+                            float vp[3];
+                            xform_pt(M, verts[vi].p, vp);
+                            for (int a = 0; a < 3; ++a) {
+                                pbox.min[a] = std::min(pbox.min[a], vp[a]);
+                                pbox.max[a] = std::max(pbox.max[a], vp[a]);
+                            }
+                            y_sum += vp[1];
+                            ++y_cnt;
+                        }
+                        if (y_cnt == 0) continue;
+                        const float wy = static_cast<float>(y_sum / static_cast<double>(y_cnt));
+                        probe_water_box(oname, "track_material", pbox, wy);
+                    }
+                }
+            }
+            // Live EE WaterSurface at *(0x3DC134)
+            if (g_ram) {
+                const uint32_t ws = ee_r32(0x003DC134u);
+                if (valid_ram(ws, 0x54u)) {
+                    const float wx = rf(ws + 0x24u), wy = rf(ws + 0x28u), wz = rf(ws + 0x2Cu);
+                    if (std::isfinite(wx) && std::isfinite(wy) && std::isfinite(wz)) {
+                        eod::assets::Aabb wbox{{wx, wy, wz}, {wx, wy, wz}};
+                        bool have_tiles = false;
+                        uint32_t tile = ee_r32(ws + 0x40u);
+                        for (int guard = 0; tile && guard < 256 && valid_ram(tile, 0x1BCu); ++guard) {
+                            const float a0 = rf(tile + 0x1A4u), a1 = rf(tile + 0x1A8u);
+                            const float b0 = rf(tile + 0x1ACu), b1 = rf(tile + 0x1B0u);
+                            if (std::isfinite(a0) && std::isfinite(a1) && std::isfinite(b0) && std::isfinite(b1) &&
+                                std::fabs(a0) < 50000.0f && std::fabs(a1) < 50000.0f &&
+                                std::fabs(b0) < 50000.0f && std::fabs(b1) < 50000.0f) {
+                                const float x0 = std::min(a0, b0), x1 = std::max(a0, b0);
+                                const float z0 = std::min(a1, b1), z1 = std::max(a1, b1);
+                                if (!have_tiles) {
+                                    wbox = {{x0, wy, z0}, {x1, wy, z1}};
+                                    have_tiles = true;
+                                } else {
+                                    wbox.min[0] = std::min(wbox.min[0], x0);
+                                    wbox.max[0] = std::max(wbox.max[0], x1);
+                                    wbox.min[2] = std::min(wbox.min[2], z0);
+                                    wbox.max[2] = std::max(wbox.max[2], z1);
+                                }
+                            }
+                            tile = ee_r32(tile + 0x1B8u);
+                        }
+                        if (!have_tiles) {
+                            wbox = {{wx - 15.0f, wy, wz - 15.0f}, {wx + 15.0f, wy, wz + 15.0f}};
+                        }
+                        const size_t before = wcands.size();
+                        probe_water_box("ee_water_surface", "ee_water", wbox, wy);
+                        if (wcands.size() == before) {
+                            // Fallback directly at WaterSurface center
+                            float gy = wy;
+                            if (w) {
+                                if (auto h = eod::core::ground_height(*w, wx, wz, wy + 5.0f)) gy = *h;
+                            } else if (ops.ground_snap_y) {
+                                ops.ground_snap_y(wx, wz, gy);
+                            }
+                            wcands.push_back({"ee_water_surface", "ee_water", wx, gy, wz, wy, wy - gy, wbox, 0.0f});
+                        }
+                    }
+                }
+            }
+            std::sort(wcands.begin(), wcands.end(), [](const WaterCand &a, const WaterCand &b) {
+                return a.rank < b.rank;
+            });
+            std::vector<WaterCand> wdedup;
+            for (const auto &c : wcands) {
+                bool dup = false;
+                for (const auto &e : wdedup) {
+                    if (std::hypot(c.x - e.x, c.z - e.z) < 12.0f && c.source == e.source) { dup = true; break; }
+                }
+                if (!dup) wdedup.push_back(c);
+            }
+            Json out = Json::array();
+            for (size_t i = 0; i < wdedup.size() && static_cast<int>(i) < limit; ++i) {
+                const auto &c = wdedup[i];
+                out.push_back({
+                    {"name", c.name},
+                    {"source", c.source},
+                    {"pos", {c.x, c.gy, c.z}},
+                    {"water_y", c.water_y},
+                    {"depth", c.depth},
+                    {"aabb", aabb_json(c.aabb)},
+                });
+            }
+            r["water"] = std::move(out);
+        }
+
+        // 3. FLARES (EE FlareSource[24] light poles with inward drivable targets)
+        if (want.count("flares")) {
+            float cx = 0.0f, cz = 0.0f;
+            if (!flare_recs.empty()) {
+                for (const auto &f : flare_recs) { cx += f.pole[0]; cz += f.pole[2]; }
+                cx /= static_cast<float>(flare_recs.size());
+                cz /= static_cast<float>(flare_recs.size());
+            }
+            Json out = Json::array();
+            for (size_t i = 0; i < flare_recs.size() && static_cast<int>(i) < limit; ++i) {
+                const auto &f = flare_recs[i];
+                float dx = cx - f.pole[0], dz = cz - f.pole[2];
+                const float dl = std::hypot(dx, dz);
+                if (dl > 1e-3f) { dx = dx / dl * 8.0f; dz = dz / dl * 8.0f; }
+                else { dx = 8.0f; dz = 0.0f; }
+                const float tx = f.pole[0] + dx, tz = f.pole[2] + dz;
+                float dgy = f.ground_y;
+                bool got = false;
+                if (w) {
+                    if (auto h = eod::core::ground_height(*w, tx, tz, f.pole[1] + 5.0f)) { dgy = *h; got = true; }
+                }
+                if (!got && ops.ground_snap_y) ops.ground_snap_y(tx, tz, dgy);
+                out.push_back({
+                    {"index", f.index},
+                    {"pole_pos", {f.pole[0], f.pole[1], f.pole[2]}},
+                    {"ground_pos", {f.pole[0], f.ground_y, f.pole[2]}},
+                    {"drive_pos", {tx, dgy, tz}},
+                    {"height", f.pole[1] - f.ground_y},
+                });
+            }
+            r["flares"] = std::move(out);
+        }
+
+        // 4. DARK POCKETS (drivable points farthest from all FlareSource poles, clustered by 15m)
+        if (want.count("dark_pockets")) {
+            struct Pocket { float x, gy, z, min_dist; };
+            std::vector<Pocket> cands;
+            auto eval_pt = [&](float x, float gy, float z) {
+                float md = flare_recs.empty() ? 0.0f : FLT_MAX;
+                for (const auto &f : flare_recs) {
+                    const float d = std::hypot(x - f.pole[0], z - f.pole[2]);
+                    if (d < md) md = d;
+                }
+                cands.push_back({x, gy, z, md});
+            };
+            if (w && w->loaded()) {
+                const auto &tris = w->collision_tris;
+                const size_t step = std::max<size_t>(1u, tris.size() / 3000u);
+                for (size_t i = 0; i < tris.size(); i += step) {
+                    if (tris[i].normal[1] <= 0.85f) continue;
+                    const float x = (tris[i].v[0][0] + tris[i].v[1][0] + tris[i].v[2][0]) / 3.0f;
+                    const float y = (tris[i].v[0][1] + tris[i].v[1][1] + tris[i].v[2][1]) / 3.0f;
+                    const float z = (tris[i].v[0][2] + tris[i].v[1][2] + tris[i].v[2][2]) / 3.0f;
+                    eval_pt(x, y, z);
+                }
+                const auto rnodes = w->file().get<eod::assets::RouteNode>(eod::assets::Section::RouteNodes);
+                for (const auto &rn : rnodes) {
+                    float gy = rn.pos[1];
+                    if (auto h = eod::core::ground_height(*w, rn.pos[0], rn.pos[2], rn.pos[1] + 5.0f)) gy = *h;
+                    eval_pt(rn.pos[0], gy, rn.pos[2]);
+                }
+            }
+            std::sort(cands.begin(), cands.end(), [](const Pocket &a, const Pocket &b) {
+                return a.min_dist > b.min_dist;
+            });
+            Json out = Json::array();
+            std::vector<Pocket> kept;
+            for (const auto &p : cands) {
+                bool near = false;
+                for (const auto &k : kept) {
+                    if (std::hypot(p.x - k.x, p.z - k.z) < 15.0f) { near = true; break; }
+                }
+                if (near) continue;
+                kept.push_back(p);
+                out.push_back({{"pos", {p.x, p.gy, p.z}}, {"min_flare_dist", p.min_dist}});
+                if (static_cast<int>(kept.size()) >= limit) break;
+            }
+            r["dark_pockets"] = std::move(out);
+        }
+
+        // 5. COLORED WALLS (high-chroma textures for color-bleed / bounce lighting QA)
+        if (want.count("colored_walls")) {
+            struct WallCand {
+                std::string name, texture;
+                uint8_t rgb[3];
+                int chroma;
+                float wall_pos[3], drive_pos[3];
+                eod::assets::Aabb aabb;
+            };
+            std::vector<WallCand> cands;
+            if (w && w->loaded()) {
+                for (uint32_t i = 0; i < w->object_count(); ++i) {
+                    if (!obj_vis(i)) continue;
+                    const auto &box = w->world_aabbs[i];
+                    if (box.max[1] - box.min[1] < 0.8f) continue;
+                    const uint32_t mid = w->model_ids[i];
+                    if (mid >= w->models.size()) continue;
+                    const auto &model = w->models[mid];
+                    int best_chroma = -1;
+                    uint8_t best_rgb[3] = {};
+                    std::string best_tex;
+                    for (uint32_t pi = 0; pi < model.part_count; ++pi) {
+                        const uint32_t pidx = model.first_part + pi;
+                        if (pidx >= w->mesh_parts.size()) break;
+                        const uint32_t mat_idx = w->mesh_parts[pidx].material;
+                        if (mat_idx >= w->materials.size()) continue;
+                        const auto &mat = w->materials[mat_idx];
+                        if (mat.flags & eod::assets::MAT_WATER) continue;
+                        if (mat.texture >= w->textures.size()) continue;
+                        const auto &tex = w->textures[mat.texture];
+                        const int mx = std::max({int(tex.average_rgb[0]), int(tex.average_rgb[1]), int(tex.average_rgb[2])});
+                        const int mn = std::min({int(tex.average_rgb[0]), int(tex.average_rgb[1]), int(tex.average_rgb[2])});
+                        const int chroma = mx - mn;
+                        if (chroma >= 60 && mx >= 120 && chroma > best_chroma) {
+                            best_chroma = chroma;
+                            best_rgb[0] = tex.average_rgb[0];
+                            best_rgb[1] = tex.average_rgb[1];
+                            best_rgb[2] = tex.average_rgb[2];
+                            best_tex = std::string(w->str(tex.name));
+                        }
+                    }
+                    if (best_chroma < 60) continue;
+                    const float wx = 0.5f * (box.min[0] + box.max[0]);
+                    const float wy = 0.5f * (box.min[1] + box.max[1]);
+                    const float wz = 0.5f * (box.min[2] + box.max[2]);
+                    const float probes[8][2] = {
+                        {box.max[0] + 3.0f, wz}, {box.min[0] - 3.0f, wz},
+                        {wx, box.max[2] + 3.0f}, {wx, box.min[2] - 3.0f},
+                        {box.max[0] + 4.5f, wz}, {box.min[0] - 4.5f, wz},
+                        {wx, box.max[2] + 4.5f}, {wx, box.min[2] - 4.5f},
+                    };
+                    float dpos[3] = {wx, box.min[1], wz};
+                    bool got_drive = false;
+                    for (const auto &prb : probes) {
+                        eod::core::RayHit hit;
+                        if (eod::core::raycast_collision(*w, {prb[0], box.max[1] + 3.0f, prb[1]}, {0.0f, -1.0f, 0.0f}, 30.0f, hit) &&
+                            hit.normal.y > 0.80f) {
+                            dpos[0] = prb[0];
+                            dpos[1] = (box.max[1] + 3.0f) - hit.t;
+                            dpos[2] = prb[1];
+                            got_drive = true;
+                            break;
+                        }
+                    }
+                    if (!got_drive) continue;
+                    std::string oname(w->object_name(i));
+                    if (oname.empty()) oname = std::string(w->str(model.name));
+                    cands.push_back({oname, best_tex, {best_rgb[0], best_rgb[1], best_rgb[2]}, best_chroma,
+                                     {wx, wy, wz}, {dpos[0], dpos[1], dpos[2]}, box});
+                }
+            }
+            std::sort(cands.begin(), cands.end(), [](const WallCand &a, const WallCand &b) {
+                return a.chroma > b.chroma;
+            });
+            Json out = Json::array();
+            std::vector<WallCand> kept;
+            for (const auto &c : cands) {
+                bool near = false;
+                for (const auto &k : kept) {
+                    if (std::hypot(c.wall_pos[0] - k.wall_pos[0], c.wall_pos[2] - k.wall_pos[2]) < 10.0f) { near = true; break; }
+                }
+                if (near) continue;
+                kept.push_back(c);
+                out.push_back({
+                    {"name", c.name},
+                    {"texture", c.texture},
+                    {"avg_rgb", {c.rgb[0], c.rgb[1], c.rgb[2]}},
+                    {"wall_pos", {c.wall_pos[0], c.wall_pos[1], c.wall_pos[2]}},
+                    {"drive_pos", {c.drive_pos[0], c.drive_pos[1], c.drive_pos[2]}},
+                    {"aabb", aabb_json(c.aabb)},
+                });
+                if (static_cast<int>(kept.size()) >= limit) break;
+            }
+            r["colored_walls"] = std::move(out);
+        }
+
+        // 6. PROPS (hay, bale, tire, barrel, grandstand, bleacher, barn, bridge, tunnel, tree)
+        if (want.count("props")) {
+            static const char *const kKeywords[] = {
+                "hay", "bale", "tire", "tyre", "barrel", "drum",
+                "grandstand", "bleacher", "barn", "bridge", "tunnel", "tree"
+            };
+            struct PropCand {
+                std::string kind, name;
+                float cx, cy, cz, gy;
+                eod::assets::Aabb aabb;
+            };
+            std::vector<PropCand> kept;
+            if (w && w->loaded()) {
+                for (uint32_t i = 0; i < w->object_count(); ++i) {
+                    if (!obj_vis(i)) continue;
+                    const uint32_t mid = w->model_ids[i];
+                    if (mid >= w->models.size()) continue;
+                    const std::string oname = std::string(w->object_name(i));
+                    const std::string mname = std::string(w->str(w->models[mid].name));
+                    const std::string tname = std::string(w->model_primary_texture(mid));
+                    const std::string hay = to_lower_ascii(oname + " " + mname + " " + tname);
+                    const char *matched = nullptr;
+                    for (const char *kw : kKeywords) {
+                        if (hay.find(kw) != std::string::npos) { matched = kw; break; }
+                    }
+                    if (!matched) continue;
+                    const auto &box = w->world_aabbs[i];
+                    const float cx = 0.5f * (box.min[0] + box.max[0]);
+                    const float cy = 0.5f * (box.min[1] + box.max[1]);
+                    const float cz = 0.5f * (box.min[2] + box.max[2]);
+                    bool near = false;
+                    for (const auto &k : kept) {
+                        if (k.kind == matched && std::hypot(cx - k.cx, cz - k.cz) < 8.0f) { near = true; break; }
+                    }
+                    if (near) continue;
+                    float gy = box.min[1];
+                    if (auto h = eod::core::ground_height(*w, cx, cz, box.max[1] + 2.0f)) gy = *h;
+                    kept.push_back({matched, !oname.empty() ? oname : mname, cx, cy, cz, gy, box});
+                    if (static_cast<int>(kept.size()) >= limit) break;
+                }
+            }
+            Json out = Json::array();
+            for (const auto &p : kept) {
+                out.push_back({
+                    {"kind", p.kind},
+                    {"name", p.name},
+                    {"pos", {p.cx, p.cy, p.cz}},
+                    {"ground_y", p.gy},
+                    {"aabb", aabb_json(p.aabb)},
+                });
+            }
+            r["props"] = std::move(out);
+        }
+
+        finish_req(pr, std::move(r));
+        return;
+    }
+
+    if (cmd == "render.telemetry") {
+        const auto st = native::shadow_lab_stats();
+        const eod::core::TrackWorld *w = eod::engine::active_track();
+        Json r = make_base_reply(req, true);
+        r["track"] = (w && w->loaded()) ? std::string(w->name()) : std::string();
+        r["vblank"] = g_ram ? ee_r32(kAddrVblank) : 0u;
+        r["race_tick"] = g_ram ? ee_r32(kAddrRaceTick) : 0u;
+        r["paused"] = g_ram ? (ee_r32(kAddrPauseState) != 0u || srv.pause_hold) : srv.pause_hold;
+        const uint32_t ncars = g_ram ? std::min<uint32_t>(ee_r32(kAddrCarCountPhys), battle_layout::kMaxCars) : 0u;
+        r["car_count"] = ncars;
+        r["shadow"] = {
+            {"passes", st.passes},
+            {"frame", st.frame},
+            {"width", st.width},
+            {"height", st.height},
+            {"resolution", st.resolution},
+            {"debug_mode", st.debug_mode},
+            {"is_day", st.is_day},
+            {"cut_invalidated", st.cut_invalidated},
+            {"far_updated", st.far_updated},
+            {"sun_dir", {st.sun_dir[0], st.sun_dir[1], st.sun_dir[2]}},
+            {"opacity", st.opacity},
+            {"near_world", st.near_world},
+            {"near_queue", st.near_queue},
+            {"far_world", st.far_world},
+            {"far_queue", st.far_queue},
+            {"night_tower_count", st.night_tower_count},
+            {"suppressed_ps2_shadows", st.suppressed_ps2_shadows},
+            {"suppressed_fake_shadows", st.suppressed_fake_shadows},
+            {"cpu_ms", st.cpu_ms},
+        };
+        if (g_ram) {
+            r["env"] = {
+                {"sun_dir", {rf(0x004CD2E8u), rf(0x004CD2ECu), rf(0x004CD2F0u)}},
+                {"sun_is_day", ee_r32(0x003DBB40u) != 0u},
+                {"sun_intensity", rf(0x003DBB38u)},
+                {"shadow_alpha", ee_r32(0x003DC064u)},
+                {"has_water", ee_r32(0x003DC134u) != 0u},
+            };
+        }
+        Json flares = Json::array();
+        if (g_ram) {
+            uint32_t fcnt = 0;
+            std::memcpy(&fcnt, g_ram + 0x003DBF68u, 4);
+            fcnt = std::min(fcnt, 24u);
+            for (uint32_t i = 0; i < fcnt; ++i) {
+                float p[3] = {};
+                std::memcpy(p, g_ram + 0x003DBB48u + i * 0x2Cu + 0x04u, 12);
+                if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) continue;
+                float gy = p[1];
+                if (w) {
+                    if (auto h = eod::core::ground_height(*w, p[0], p[2], p[1] + 2.0f)) gy = *h;
+                } else if (ops.ground_snap_y) {
+                    ops.ground_snap_y(p[0], p[2], gy);
+                }
+                flares.push_back({{"index", i}, {"pos", {p[0], p[1], p[2]}}, {"ground_y", gy}});
+            }
+        }
+        r["flares"] = std::move(flares);
+        if (read_boolish(req, "include_cars", false)) {
+            Json cars = Json::array();
+            for (uint32_t i = 0; i < ncars; ++i) {
+                const uint32_t car = resolve_car(i);
+                if (!car) continue;
+                cars.push_back({
+                    {"slot", i},
+                    {"pos", {rf(car + kCarPose + 36u), rf(car + kCarPose + 40u), rf(car + kCarPose + 44u)}},
+                    {"vel", {rf(car + kCarVel), rf(car + kCarVel + 4u), rf(car + kCarVel + 8u)}},
+                    {"up_y", rf(car + kCarPose + 16u)},
+                    {"damage", rf(car + kCarDamage)},
+                    {"wrecked", ee_r32(car + kCarWreck) != 0u},
+                    {"human", netplay_car::is_human(car)},
+                    {"puppet", netplay_car::is_puppet(car)},
+                });
+            }
+            r["cars"] = std::move(cars);
+        }
+        finish_req(pr, std::move(r));
+        return;
+    }
+
     finish_req(pr, make_err_reply(req, "Unknown command: " + cmd));
 }
 
@@ -2111,6 +3405,7 @@ void stop() {
     }
     srv.step_remaining = 0;
     srv.pause_hold = false;
+    srv.puppet_slots.clear();
     srv.port = 0;
     srv.running.store(false);
 }
@@ -2156,6 +3451,31 @@ extern "C" void live_link_pump() {
 
     if (wops.tick_inputs) {
         wops.tick_inputs();
+    }
+
+    // Maintain frozen/hidden puppet slots across frames; auto-clear when the world/track changes.
+    if (!srv.puppet_slots.empty()) {
+        const uint64_t cur_gen = eod::engine::active_generation();
+        const uint32_t cur_car0 = resolve_car(0u);
+        if (cur_gen != srv.puppet_track_gen || cur_car0 != srv.puppet_car0 || cur_car0 == 0u) {
+            srv.puppet_slots.clear();
+            srv.puppet_track_gen = cur_gen;
+            srv.puppet_car0 = cur_car0;
+        } else {
+            const float zero[3] = {0.0f, 0.0f, 0.0f};
+            const float parked[12] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0.0f, -500.0f, 0.0f};
+            for (const auto &kv : srv.puppet_slots) {
+                const uint32_t car = resolve_car(kv.first);
+                if (!car) continue;
+                if (kv.second.hidden) {
+                    netplay_car::set_puppet(car, true);
+                    apply_car_pose(kv.first, car, parked, zero, zero, ops, true);
+                } else if (kv.second.frozen) {
+                    netplay_car::set_puppet(car, true);
+                    apply_car_pose(kv.first, car, kv.second.pose, zero, zero, ops, true);
+                }
+            }
+        }
     }
 
     // Complete any N-frame single-step window that just finished its Nth simulation tick.

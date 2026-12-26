@@ -39,6 +39,7 @@ struct SessionRequest {
     int paint = 0;                 // 0-based paint index among the model's vehicle records
     int humans = 1;                // 1..4: head-to-head split screen when > 1 (GameDoHeadToHead)
     int ai = -1;                   // Battle/Action AI count override (0..127), or -1 for native default
+    std::vector<std::string> ai_cars; // optional specific AI vehicle model overrides (e.g. "Bus", "Hearse")
     int laps = -1;                 // 1..50: race lap override, or -1 for native rules
     match_rules::Rules rules{};    // kills= / time= / flags= / targets=: match end rules (0 = game default)
     std::string place;             // career: free-roam place (career_place_index); default home
@@ -63,6 +64,7 @@ struct PendingOfflineMatch {
     std::string mutator_json;       // Serialized mutator::GametypeConfig
     int humans = 1;                 // 1..4
     int ai_bots = -1;               // -1 = native default, 0..127 = explicit count
+    std::vector<std::string> ai_cars; // optional specific AI vehicle model overrides
     int laps = -1;                  // -1 = native default, 1..50
     int dare_drivers = 0;           // a dare's drivers: -1 easier, 0 original, 1 harder
     match_rules::Rules rules{};     // host-chosen match end rules (0 = game default)
@@ -164,6 +166,8 @@ void session_race_loop_ended();         // keeps a split-screen finish
 bool session_split_results_ready();
 void session_online_event_over();        // keeps an online dare
 int session_ai_override();
+bool session_resolve_vehicle_id(const std::string &name, int paint, uint32_t &out_id);
+const std::vector<std::string> &session_ai_car_overrides();
 // Active single-event contest ID when a direct/online/offline single-event launch is armed,
 // or 0xFFFFFFFFu for multi-event Eves (Career / native Arcade).
 uint32_t session_single_event_contest();

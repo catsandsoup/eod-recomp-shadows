@@ -485,6 +485,7 @@ int find_contest(uint32_t eve, const std::string &name) {
         if (battle_8 >= 0) return battle_8;
         if (battle_4 >= 0) return battle_4;
         if (first_battle >= 0) return first_battle;
+        if (first_contest >= 0) return first_contest;
     }
     return -1;
 }
@@ -920,6 +921,7 @@ void arm_offline_match_plan(const PendingOfflineMatch &m) {
     P.req.event = m.event;
     P.req.humans = std::clamp(m.humans, 1, 4);
     P.req.ai = m.ai_bots;
+    P.req.ai_cars = m.ai_cars;
     P.req.laps = m.laps;
     P.req.rules = m.rules;
     match_rules::set_active(m.rules);
@@ -1077,6 +1079,17 @@ bool session_parse(const char *text, SessionRequest &out, std::string &err) {
         else if (key == "paint") { if (!number(val, v) || v < 0 || v > 63) { err = "bad paint '" + val + "'"; return false; } r.paint = (int)v; }
         else if (key == "humans") { if (!number(val, v) || v < 1 || v > 4) { err = "bad humans '" + val + "'"; return false; } r.humans = (int)v; }
         else if (key == "ai") { if (!number(val, v) || v < 0 || v > 127) { err = "bad ai '" + val + "'"; return false; } r.ai = (int)v; }
+        else if (key == "ai_cars") {
+            r.ai_cars.clear();
+            size_t p = 0;
+            while (p <= val.size()) {
+                size_t comma = val.find(',', p);
+                if (comma == std::string::npos) comma = val.size();
+                const std::string tok = trim(val.substr(p, comma - p));
+                if (!tok.empty()) r.ai_cars.push_back(tok);
+                p = comma + 1;
+            }
+        }
         else if (key == "laps") { if (!number(val, v) || v < 1 || v > 50) { err = "bad laps '" + val + "'"; return false; } r.laps = (int)v; }
         else if (key == "kills") { if (!number(val, v) || v < 0 || v > match_rules::kMaxKills) { err = "bad kills '" + val + "'"; return false; } r.rules.kills = (int)v; }
         else if (key == "time") { if (!number(val, v) || (v != 0 && (v < match_rules::kMinTime || v > match_rules::kMaxTime))) { err = "bad time '" + val + "'"; return false; } r.rules.time_limit_s = (int)v; }
@@ -1304,6 +1317,25 @@ int session_ai_override() {
         return g_pending_offline.ai_bots;
     }
     return (P.requested && P.req.mode == "action") ? P.req.ai : -1;
+}
+
+bool session_resolve_vehicle_id(const std::string &name, int paint, uint32_t &out_id) {
+    if (!g_ram) return false;
+    const long id = find_car(name, paint);
+    if (id < 0) return false;
+    out_id = static_cast<uint32_t>(id);
+    return true;
+}
+
+const std::vector<std::string> &session_ai_car_overrides() {
+    if (g_pending_offline.active && !g_pending_offline.ai_cars.empty()) {
+        return g_pending_offline.ai_cars;
+    }
+    if (P.requested && P.req.mode == "action" && !P.req.ai_cars.empty()) {
+        return P.req.ai_cars;
+    }
+    static const std::vector<std::string> kEmpty;
+    return kEmpty;
 }
 
 uint32_t session_single_event_contest() {
@@ -1978,6 +2010,7 @@ extern "C" void f_00120650(void) {
                 if (battle_8 >= 0) pos = battle_8;
                 else if (battle_4 >= 0) pos = battle_4;
                 else if (first_battle >= 0) pos = first_battle;
+                else if (count > 0) pos = 0;
             }
         }
         if (pos >= 0) {

@@ -25,6 +25,12 @@ struct GuestOps {
     void (*set_live_ctrl)(const PieLiveControlUpdate &u) = nullptr;
     PieLiveControlUpdate (*get_live_ctrl)() = nullptr;
     void (*set_free_cam_pose)(const float pos[3], const float *yaw, const float *pitch) = nullptr;
+    bool (*launch_freeroam)(const std::string &track, const std::string &car, int ai,
+                            const std::vector<std::string> &ai_cars, const std::string &event) = nullptr;
+    bool (*dent_car)(uint32_t car, const float local_point[3], const float local_impulse[3],
+                     uint32_t surface) = nullptr;
+    void (*set_car_parts)(uint32_t car, uint16_t panels, uint8_t wheels, int side) = nullptr;
+    void (*catalog_snapshot)(std::vector<std::string> &tracks, std::vector<std::string> &vehicles) = nullptr;
 };
 
 struct PaintBridgeOps {

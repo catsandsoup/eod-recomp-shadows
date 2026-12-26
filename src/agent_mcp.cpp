@@ -540,6 +540,7 @@ GAME SIDE: count one more thing with play_stats::count("kind:word") (src/play_st
 WAIT FOR A LINE: game_wait {"log":"standings committed","timeout_s":120}.
 FREEZE: "not answering" means the main loop is stuck; "exited or crashed" means read the console tail.
 ENGINE: game_command {"request":{"cmd":"sim","op":"pause"}}, race.cars, car.pose, cam, peek, poke. These prove engine facts, not player flows.
+PUPPET DEVTOOLS: puppet_freeroam (live track switch / catalog), puppet_landmarks (roofs/water/flares/dark_pockets/colored_walls/props), puppet_car (safe ground-snapped teleport/tilt/stack/freeze/isolate), puppet_dent (real collision deformation), puppet_camera (orbit look_at), puppet_render (sun presets & shadow debug), puppet_telemetry (shadow/flares/env/cars).
 COMPARE BUILDS: game_launch {"executable":"/abs/other/eod"}.
 ADD A TOOL when you repeat a path twice: src/agent_mcp.cpp add_tools(); engine facts come from a command in src/live_link.cpp execute_on_ee. Then add one line here.)"}};
     Json topics = Json::array();
@@ -754,7 +755,16 @@ private:
         const bool racing = args.contains("race");
         std::string race;
         if (racing) for (const auto &[key, value] : args["race"].items()) {
-            const std::string text = value.is_string() ? value.get<std::string>() : value.dump();
+            std::string text;
+            if (key == "ai_cars" && value.is_array()) {
+                for (const auto &v : value) {
+                    if (!v.is_string()) fail("race.ai_cars items must be strings");
+                    if (!text.empty()) text += ",";
+                    text += v.get<std::string>();
+                }
+            } else {
+                text = value.is_string() ? value.get<std::string>() : value.dump();
+            }
             if ((key + text).find(';') != std::string::npos || key.find('=') != std::string::npos) fail("race: bad value for " + key);
             race += (race.empty() ? "" : ";") + key + "=" + text;
         }
@@ -1533,7 +1543,7 @@ void Agent::add_tools() {
     tools_ = {
         {"game_launch",
          "Start the real game in a window for testing and wait for the main menu. It runs on a private copy of the player's settings, saves and liveries, so nothing you do reaches the player's files. Muted and cut off from the internet and LAN unless asked. mods installs .eodmod files first. race starts straight in an event, skipping the menus. Use one game unless you are testing online play: then launch the second under another game name.",
-         R"j({"local_relay":{"type":"boolean","description":"Online play between games on this computer only, over a private relay. online_start does this for you"},"nickname":{"type":"string","maxLength":15},"restart":{"type":"boolean","description":"Close a game that is already running first"},"player_data":{"type":"boolean","description":"Copy the player's saves and liveries (default true); false starts empty"},"keep_data":{"type":"boolean","description":"Start again on this game name's last run: its saves, records and settings as it left them. Use it with restart to check that something is still there"},"controllers":{"type":"integer","minimum":1,"maximum":4,"description":"Virtual controllers plugged in (2-4 for split-screen)"},"width":{"type":"integer"},"height":{"type":"integer"},"fullscreen":{"type":"boolean"},"uncapped":{"type":"boolean","description":"No frame-rate limit (default true)"},"sound":{"type":"boolean"},"mods":{"type":"array","items":{"type":"string"},"description":".eodmod files"},"race":{"type":"object","description":"{mode: action, track, event, car, ai, laps, humans}"},"ai_drives":{"type":"boolean","description":"The event's own AI drives every player seat (default true with race)"},"network":{"type":"boolean","description":"Allow the internet relay and LAN"},"ini":{"type":"string","description":"Extra eod.ini text"},"executable":{"type":"string","description":"Another eod build, for before/after comparisons"}})j",
+         R"j({"local_relay":{"type":"boolean","description":"Online play between games on this computer only, over a private relay. online_start does this for you"},"nickname":{"type":"string","maxLength":15},"restart":{"type":"boolean","description":"Close a game that is already running first"},"player_data":{"type":"boolean","description":"Copy the player's saves and liveries (default true); false starts empty"},"keep_data":{"type":"boolean","description":"Start again on this game name's last run: its saves, records and settings as it left them. Use it with restart to check that something is still there"},"controllers":{"type":"integer","minimum":1,"maximum":4,"description":"Virtual controllers plugged in (2-4 for split-screen)"},"width":{"type":"integer"},"height":{"type":"integer"},"fullscreen":{"type":"boolean"},"uncapped":{"type":"boolean","description":"No frame-rate limit (default true)"},"sound":{"type":"boolean"},"mods":{"type":"array","items":{"type":"string"},"description":".eodmod files"},"race":{"type":"object","description":"{mode: action, track, event, car, ai, ai_cars, laps, humans}"},"ai_drives":{"type":"boolean","description":"The event's own AI drives every player seat (default true with race)"},"network":{"type":"boolean","description":"Allow the internet relay and LAN"},"ini":{"type":"string","description":"Extra eod.ini text"},"executable":{"type":"string","description":"Another eod build, for before/after comparisons"}})j",
          {}, [this](const Json &a) { return launch(a); }},
         {"game_stop", "Close the game started by game_launch and list the problems in its log. This is cleanup, not a test of quitting: test that through the menus.", "{}", {},
          [this](const Json &) { Result r; r.data = stop(); return r; }},
@@ -1716,6 +1726,211 @@ void Agent::add_tools() {
          }},
         {"paint_verify", "Repaint the whole car from scratch and compare it with what the quick partial repaints had drawn. identical must be true: run it after a batch of edits.", "{}", {},
          [this](const Json &) { Result r; r.data = ask({{"cmd", "paint.verify"}}); return r; }},
+        {"puppet_freeroam",
+         "Switch tracks or launch a live Free Roam / staged match without restarting the game (works from Home Hub or mid-race). Pass catalog:true to list all tracks and vehicles.",
+         R"j({"track":{"type":"string","description":"Track name (e.g. Welch, Woodly, Afton, Anoka, Hastings)"},"car":{"type":"string","description":"Player vehicle model (default Hurricane)"},"ai":{"type":"integer","minimum":0,"maximum":127,"description":"AI car count (default 0 for solo free roam)"},"ai_cars":{"type":"array","items":{"type":"string"},"description":"Specific AI vehicle models (e.g. [\"Bus\",\"Hearse\"])"},"event":{"type":"string","description":"Event name (default Battle; falls back to first track contest for free roam)"},"wait_ready":{"type":"boolean","description":"Wait until race_live on the new track (default true)"},"timeout_s":{"type":"number","description":"Wait timeout in seconds (default 45)"},"catalog":{"type":"boolean","description":"Return available tracks and vehicles without switching"}})j",
+         {},
+         [this](const Json &a) {
+             if (get(a, "catalog", false)) {
+                 Result r;
+                 r.data = command({{"cmd", "session.catalog"}});
+                 return r;
+             }
+             const std::string track = get<std::string>(a, "track", "");
+             if (track.empty()) fail("Missing track (or pass catalog: true)");
+             const Json pre_tel = ask({{"cmd", "render.telemetry"}});
+             const Json pre_ws = ask({{"cmd", "world.full_state"}});
+             const bool was_racing = pre_ws.value("screen", "") == "race_live" || pre_ws.value("screen", "") == "race_paused" || pre_tel.value("car_count", 0u) > 0u;
+             const std::string pre_track = pre_tel.value("track", "");
+             const uint32_t pre_tick = pre_tel.value("race_tick", 0u);
+
+             Json req = {
+                 {"cmd", "session.freeroam"},
+                 {"track", track},
+                 {"car", get<std::string>(a, "car", "Hurricane")},
+                 {"ai", get(a, "ai", 0)},
+                 {"event", get<std::string>(a, "event", "Battle")},
+             };
+             if (a.contains("ai_cars")) req["ai_cars"] = a["ai_cars"];
+             Json launched = command(std::move(req));
+
+             if (!get(a, "wait_ready", true)) {
+                 Result r;
+                 r.data = std::move(launched);
+                 return r;
+             }
+
+             const double timeout = std::clamp(get(a, "timeout_s", 45.0), 5.0, 120.0);
+             const auto deadline = Clock::now() + std::chrono::milliseconds(int(timeout * 1000));
+             bool saw_transition = !was_racing;
+             Json final_ws, final_tel;
+             for (;;) {
+                 final_ws = ask({{"cmd", "world.full_state"}});
+                 final_tel = ask({{"cmd", "render.telemetry"}});
+                 const std::string scr = final_ws.value("screen", "");
+                 const uint32_t cars = final_tel.value("car_count", 0u);
+                 const uint32_t tick = final_tel.value("race_tick", 0u);
+                 const std::string cur_track = final_tel.value("track", "");
+                 if (!saw_transition) {
+                     if (scr != "race_live" || cars == 0u || tick < pre_tick || (!cur_track.empty() && cur_track != pre_track)) {
+                         saw_transition = true;
+                     }
+                 }
+                 if (saw_transition && scr == "race_live" && cars > 0u && tick >= 2u && !cur_track.empty()) {
+                     break;
+                 }
+                 if (Clock::now() > deadline) {
+                     fail("Timed out waiting for race_live on " + track + " (now screen=" + scr + ", track=" + cur_track + ", cars=" + std::to_string(cars) + ")");
+                 }
+                 sleep_ms(100);
+             }
+             Result r;
+             r.data = {
+                 {"ok", true},
+                 {"requested_track", track},
+                 {"track", final_tel.value("track", "")},
+                 {"screen", final_ws.value("screen", "")},
+                 {"car_count", final_tel.value("car_count", 0u)},
+                 {"race_tick", final_tel.value("race_tick", 0u)},
+                 {"player_car", final_ws.value("player_car", Json::object())},
+                 {"problems", problems()},
+             };
+             return r;
+         }},
+        {"puppet_landmarks",
+         "Scan the active track for exact world coordinates of roofs (overhangs/bridges/barns), water (ponds/rivers), flares (night light poles), dark_pockets, colored_walls, and props.",
+         R"j({"kinds":{"type":"array","items":{"type":"string","enum":["roofs","water","flares","dark_pockets","colored_walls","props"]},"description":"Landmark categories to scan (default all 6)"},"limit":{"type":"integer","minimum":1,"maximum":64,"description":"Max results per category (default 12)"}})j",
+         {},
+         [raw](const Json &a) {
+             Json req = {{"cmd", "track.landmarks"}, {"limit", get(a, "limit", 12)}};
+             if (a.contains("kinds")) req["kinds"] = a["kinds"];
+             return raw(std::move(req));
+         }},
+        {"puppet_car",
+         "Teleport, orient (yaw/pitch/roll), stack, safely ground-snap without orbiting or floating wheels, reset, freeze, or isolate/hide vehicles.",
+         R"j({"slot":{"type":"integer","minimum":0,"maximum":127,"description":"Vehicle slot (default 0)"},"pos":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":3,"description":"World [x,z] or [x,y,z]"},"snap_ground":{"type":"boolean","description":"Raycast floor & add y_offset (defaults true whenever pos is provided)"},"roof_y":{"type":"number","description":"Roof ceiling Y when placing under a roof; raycasts downward from roof_y - 0.5"},"y_offset":{"type":"number","description":"Clearance above ground when snap_ground is true (default +0.50m) or above target car for on_top_of_slot (default +2.2m)"},"on_top_of_slot":{"type":"integer","minimum":0,"maximum":127},"yaw_deg":{"type":"number"},"pitch_deg":{"type":"number"},"roll_deg":{"type":"number"},"yaw":{"type":"number"},"pitch":{"type":"number"},"roll":{"type":"number"},"upright":{"type":"boolean"},"zero_vel":{"type":"boolean"},"reset":{"type":"boolean","description":"Repair & reset car first"},"freeze":{"type":"boolean","description":"Freeze/unfreeze this slot in place across frames"},"freeze_slots":{"type":"array","items":{"type":"integer"}},"unfreeze_slots":{"type":"array","items":{"type":"integer"}},"isolate_slots":{"type":"array","items":{"type":"integer"}},"hide_others":{"type":"boolean"},"clear_puppets":{"type":"boolean"}})j",
+         {},
+         [this](const Json &a) {
+             const int slot = get(a, "slot", 0);
+             Json out = {{"ok", true}, {"slot", slot}};
+             if (get(a, "reset", false)) {
+                 out["reset"] = command({{"cmd", "car.reset"}, {"slot", slot}});
+             }
+             const bool has_puppet_batch = a.contains("freeze_slots") || a.contains("unfreeze_slots") ||
+                                           a.contains("isolate_slots") || a.contains("hide_others") ||
+                                           get(a, "clear_puppets", false) ||
+                                           (a.contains("freeze") && !get(a, "freeze", false));
+             if (has_puppet_batch) {
+                 Json preq = {{"cmd", "car.puppet"}};
+                 if (get(a, "clear_puppets", false)) preq["clear_all"] = true;
+                 if (a.contains("freeze_slots")) preq["freeze_slots"] = a["freeze_slots"];
+                 if (a.contains("unfreeze_slots")) preq["unfreeze_slots"] = a["unfreeze_slots"];
+                 if (a.contains("isolate_slots")) preq["isolate_slots"] = a["isolate_slots"];
+                 if (a.contains("hide_others")) preq["hide_others"] = a["hide_others"];
+                 if (a.contains("freeze") && !get(a, "freeze", false)) {
+                     if (!preq.contains("unfreeze_slots")) preq["unfreeze_slots"] = Json::array();
+                     preq["unfreeze_slots"].push_back(slot);
+                 }
+                 out["puppet"] = command(std::move(preq));
+             }
+             const bool has_pose = a.contains("pos") || a.contains("on_top_of_slot") || a.contains("yaw_deg") ||
+                                   a.contains("pitch_deg") || a.contains("roll_deg") || a.contains("yaw") ||
+                                   a.contains("pitch") || a.contains("roll") || a.contains("upright") ||
+                                   a.contains("snap_ground") || a.contains("zero_vel");
+             if (has_pose) {
+                 Json preq = {{"cmd", "car.pose"}, {"slot", slot}};
+                 for (const char *k : {"pos", "roof_y", "y_offset", "on_top_of_slot", "yaw_deg", "pitch_deg",
+                                       "roll_deg", "yaw", "pitch", "roll", "upright", "zero_vel"}) {
+                     if (a.contains(k)) preq[k] = a[k];
+                 }
+                 if (a.contains("snap_ground")) {
+                     preq["snap_ground"] = a["snap_ground"];
+                 } else if (a.contains("pos") && !a.contains("on_top_of_slot")) {
+                     preq["snap_ground"] = true;
+                 }
+                 if (a.contains("freeze") && get(a, "freeze", false)) preq["freeze"] = true;
+                 out["pose"] = command(std::move(preq));
+             } else if (a.contains("freeze") && get(a, "freeze", false)) {
+                 out["puppet"] = command({{"cmd", "car.puppet"}, {"freeze_slots", Json::array({slot})}});
+             }
+             Result r;
+             r.data = std::move(out);
+             return r;
+         }},
+        {"puppet_dent",
+         "Deform a vehicle chassis using the real collision damage solver (front/rear/left/right/roof/tbone/all or custom local point+impulse), with optional panel detach and wheel toss.",
+         R"j({"slot":{"type":"integer","minimum":0,"maximum":127},"zone":{"type":"string","enum":["front","rear","left","right","roof","tbone","all"],"description":"Impact zone (default front)"},"severity":{"type":"number","minimum":0.1,"maximum":5.0,"description":"Impact intensity multiplier (default 1.0)"},"hits":{"type":"integer","minimum":1,"maximum":10,"description":"Number of hits (default 2)"},"point":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"impulse":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"detach_panels":{"type":"integer","minimum":0,"description":"8-bit panel bitmask (bits 0..7 detach panels) or raw 16-bit stage mask"},"toss_wheels":{"type":"integer","minimum":0,"maximum":15,"description":"4-bit wheel toss mask (1=FL,2=FR,4=RL,8=RR)"}})j",
+         {},
+         [raw](const Json &a) {
+             Json req = a;
+             req["cmd"] = "car.dent";
+             return raw(std::move(req));
+         }},
+        {"puppet_camera",
+         "Aim the free camera cleanly at a car slot or world target with orbit angles (azimuth_deg, elevation_deg, distance), or turn freecam off. Auto-steps frames when paused so the camera renders immediately.",
+         R"j({"slot":{"type":"integer","minimum":0,"maximum":127,"description":"Target vehicle slot (default 0)"},"target":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"pos":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"height_offset":{"type":"number","description":"Vertical aim offset above car origin (default 0.9)"},"azimuth_deg":{"type":"number","description":"Horizontal orbit angle in degrees (default 35)"},"elevation_deg":{"type":"number","description":"Vertical elevation angle in degrees (default 18)"},"distance":{"type":"number","description":"Camera orbit distance in metres (default 7.5)"},"relative_to_car":{"type":"boolean","description":"Interpret azimuth_deg relative to car heading (default true)"},"freecam":{"type":"boolean","description":"Enable or disable free camera (default true)"},"step_frames":{"type":"integer","minimum":0,"maximum":30,"description":"Frames to step if paused (default 2)"}})j",
+         {},
+         [this](const Json &a) {
+             const bool enable = get(a, "freecam", true);
+             Json res;
+             if (!enable) {
+                 res = command({{"cmd", "freecam"}, {"on", false}});
+             } else {
+                 Json req = a;
+                 req.erase("step_frames");
+                 req["cmd"] = "cam.look_at";
+                 res = command(std::move(req));
+             }
+             const int step_frames = std::clamp(get(a, "step_frames", 2), 0, 30);
+             if (step_frames > 0) {
+                 const Json st = ask({{"cmd", "state"}});
+                 if (st.value("paused", 0) != 0) {
+                     res["stepped"] = command({{"cmd", "sim"}, {"op", "step"}, {"frames", step_frames}});
+                 }
+             }
+             Result r;
+             r.data = std::move(res);
+             return r;
+         }},
+        {"puppet_render",
+         "Control real-time shadow sun direction (presets: noon, sunset, dusk, grazing, auto, or custom angles/dir) and shadow debug mode (0=Final, 1=Cascade/AO Mask, 2=Contact+GTAO, 3=Stock PS2 A/B).",
+         R"j({"sun_preset":{"type":"string","enum":["noon","sunset","dusk","grazing","auto"]},"sun_enabled":{"type":"boolean"},"azimuth_deg":{"type":"number"},"elevation_deg":{"type":"number"},"dir":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"debug_mode":{"type":"integer","minimum":0,"maximum":3}})j",
+         {},
+         [this](const Json &a) {
+             Json out = {{"ok", true}};
+             const std::string preset = get<std::string>(a, "sun_preset", "");
+             if (!preset.empty()) {
+                 if (preset == "auto") {
+                     out["sun"] = command({{"cmd", "shadow.sun"}, {"enabled", false}});
+                 } else {
+                     double az = 35.0, el = 55.0;
+                     if (preset == "noon") { az = 25.0; el = 72.0; }
+                     else if (preset == "sunset") { az = 65.0; el = 16.0; }
+                     else if (preset == "dusk") { az = 110.0; el = 8.0; }
+                     else if (preset == "grazing") { az = 40.0; el = 10.0; }
+                     out["sun"] = command({{"cmd", "shadow.sun"}, {"enabled", true}, {"azimuth_deg", az}, {"elevation_deg", el}});
+                 }
+             } else if (a.contains("sun_enabled") || a.contains("azimuth_deg") || a.contains("elevation_deg") || a.contains("dir")) {
+                 Json sreq = {{"cmd", "shadow.sun"}, {"enabled", get(a, "sun_enabled", true)}};
+                 if (a.contains("azimuth_deg")) sreq["azimuth_deg"] = a["azimuth_deg"];
+                 if (a.contains("elevation_deg")) sreq["elevation_deg"] = a["elevation_deg"];
+                 if (a.contains("dir")) sreq["dir"] = a["dir"];
+                 out["sun"] = command(std::move(sreq));
+             }
+             if (a.contains("debug_mode")) {
+                 out["debug"] = command({{"cmd", "shadow.debug"}, {"mode", get(a, "debug_mode", 0)}});
+             }
+             Result r;
+             r.data = std::move(out);
+             return r;
+         }},
+        {"puppet_telemetry",
+         "Read shadow lab telemetry, active night flare sources, environment lighting flags, and optional per-car poses/damage in one call.",
+         R"j({"include_cars":{"type":"boolean","description":"Include per-car poses, velocities, damage, and puppet flags (default false)"}})j",
+         {},
+         [raw](const Json &a) {
+             return raw({{"cmd", "render.telemetry"}, {"include_cars", get(a, "include_cars", false)}});
+         }},
     };
 }
 

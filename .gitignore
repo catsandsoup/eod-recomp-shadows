@@ -32,3 +32,4 @@ dist/EOD-Recomp-*/
 dist/EOD-Recomp-*.zip
 dist/SHA256SUMS-*.txt
 debug_inspect/
+assets/pbr_pack/*.htx

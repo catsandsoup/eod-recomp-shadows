@@ -50,7 +50,7 @@ struct GiShadowUBO {
 [[vk::binding(4, 0)]] Texture2D<float4> rx_albedo;
 [[vk::binding(5, 0)]] Texture2D<float4> rx_gbuf_normal;
 
-// Pass 2B Final GI + Roof Occlusion + Bilateral Bent-Normal AO & SSGI + Decoupled Direct Resolve bindings (set 0)
+// Pass 2B Final GI + Roof Occlusion + Bilateral Bent-Normal AO & SSGI + Filament GGX PBR Resolve bindings (set 0)
 [[vk::binding(0, 0)]] Texture2D<float4> shadow_mask_tex;
 [[vk::binding(1, 0)]] Texture2D<float4> ao_mask_tex;
 [[vk::binding(2, 0)]] Texture2D<float>  comp_scene_depth;
@@ -60,10 +60,15 @@ struct GiShadowUBO {
 [[vk::binding(6, 0)]] ConstantBuffer<GiShadowUBO> gi_comp;
 [[vk::binding(7, 0)]] Texture2D<float>  sky_vis_depth;
 [[vk::binding(8, 0)]] Texture2D<float4> gi_mask_tex;
+[[vk::binding(9, 0)]] Texture2D<float4> gbuf_mat;
+[[vk::binding(10, 0)]] Texture2D<float4> micro_detail_tex;
+[[vk::binding(11, 0)]] SamplerState      micro_detail_smp;
 
-// Alpha-tested caster & G-Buffer bindings (matches scene::texture_desc set 0)
+// Alpha-tested caster & G-Buffer PBR bindings (set 0)
 [[vk::binding(0, 0)]] Texture2D<float4> caster_tex;
 [[vk::binding(1, 0)]] SamplerState      caster_smp;
+[[vk::binding(2, 0)]] Texture2D<float4> pbr_normal_tex;
+[[vk::binding(3, 0)]] Texture2D<float4> pbr_orm_tex;
 
 static const float PI = 3.14159265359;
 
@@ -95,12 +100,14 @@ void ps_sun_caster_ate(CasterAteOut i) {
 }
 
 // ============================================================================
-// PASS 1B: FULL-COVERAGE WORLD-SPACE NORMAL G-BUFFER
+// PASS 1B: 2-MRT WORLD-SPACE NORMAL + LINEAR PBR ORM G-BUFFER (ZERO EXTRA GEOMETRY PASS!)
 // Reuses the 128-byte push constant block:
 //   ray_x, ray_y, ray_z, near_box -> model -> Vulkan clip rows cx, cy, cz, cw
 //   far_box, depth_fade, surface  -> model -> world rows m0, m1, m2
 //   transition.x = surface_kind (0:static_track, 1:dynamic_matte, 2:dynamic_car_body)
 //   transition.y = is_prelit (1.0 when reading baked v.c luminance, else 0.0)
+//   transition.z = packed uniform ORM fallback (R=ao8 | G=rough8<<8 | B=metal8<<16 | A=coat8<<24)
+//   transition.w = packed flags (bit0=has_orm_tex, bit1=has_normal_tex, bits 8..15=normal_str8)
 // ============================================================================
 struct GbufIn {
     [[vk::location(0)]] float3 pos : POSITION;
@@ -115,6 +122,11 @@ struct GbufOut {
     [[vk::location(1)]] float3 wpos  : TEXCOORD1;
     [[vk::location(2)]] float4 wnorm : TEXCOORD2; // xyz = world normal, w = 1 if valid
     [[vk::location(3)]] float  vlum  : TEXCOORD3; // PS2 baked vertex luminance (0.25..1.35)
+};
+
+struct GbufPixelOut {
+    [[vk::location(0)]] float4 norm_tag : SV_Target0; // xyz = world normal, w = surface tag
+    [[vk::location(1)]] float4 orm_coat : SV_Target1; // R=micro_ao, G=roughness, B=metallic, A=clearcoat
 };
 
 GbufOut gbuf_vs_common(GbufIn i) {
@@ -142,7 +154,44 @@ GbufOut gbuf_vs_common(GbufIn i) {
 GbufOut vs_gbuf(GbufIn i)     { return gbuf_vs_common(i); }
 GbufOut vs_gbuf_ate(GbufIn i) { return gbuf_vs_common(i); }
 
-float4 gbuf_ps_common(GbufOut i) {
+float4 unpack_orm_u32(uint packed) {
+    return float4(float(packed & 255u),
+                  float((packed >> 8u) & 255u),
+                  float((packed >> 16u) & 255u),
+                  float((packed >> 24u) & 255u)) * (1.0 / 255.0);
+}
+
+// OpenGL (+Y UP, +X RIGHT, +Z OUT) tangent-space normal perturbation using exact UV Jacobian
+// projected orthogonal to N_geom (zero vertex tangents required, immune to Vulkan screen-Y flips
+// and mirrored UVs, safe on dynamically deformed/wrecked cars!).
+float3 perturb_normal_opengl_y(float3 N_geom, float3 wpos, float2 uv, float3 tn_raw, float strength) {
+    float3 tn = float3(tn_raw.x * strength, tn_raw.y * strength, max(tn_raw.z, 0.15));
+    tn = normalize(tn);
+    const float3 dp1 = ddx(wpos);
+    const float3 dp2 = ddy(wpos);
+    const float2 duv1 = ddx(uv);
+    const float2 duv2 = ddy(uv);
+    const float det = duv1.x * duv2.y - duv1.y * duv2.x;
+    if (abs(det) <= 1e-10) return N_geom;
+    const float inv_det = 1.0 / det;
+    float3 T = ( dp1 * duv2.y - dp2 * duv1.y) * inv_det;
+    float3 B = (-dp1 * duv2.x + dp2 * duv1.x) * inv_det;
+    // Project T (+du = +X right) and B (+dv = -Y down in top-left image) orthogonal to N_geom
+    T = T - N_geom * dot(T, N_geom);
+    B = B - N_geom * dot(B, N_geom);
+    const float tl = length(T);
+    const float bl = length(B);
+    if (tl <= 1e-6 || bl <= 1e-6) return N_geom;
+    T /= tl;
+    B /= bl;
+    // OpenGL +Y UP: image-up is -B (-dv), image-right is +T (+du), surface-out is +N_geom
+    float3 N_p = normalize(T * tn.x - B * tn.y + N_geom * tn.z);
+    // Reject grazing inversions on heavily crumpled geometry
+    if (dot(N_p, N_geom) < 0.25) N_p = normalize(lerp(N_geom, N_p, 0.35));
+    return N_p;
+}
+
+GbufPixelOut gbuf_ps_common(GbufOut i, bool sample_pbr) {
     const float3 fraw = cross(ddx(i.wpos), ddy(i.wpos));
     const float flen = length(fraw);
     float3 N_face = (flen > 1e-8) ? (fraw / flen) : float3(0.0, 1.0, 0.0);
@@ -164,28 +213,63 @@ float4 gbuf_ps_common(GbufOut i) {
             N_out = (align > 0.15) ? N_v : normalize(lerp(N_face, N_v, 0.35));
         }
     }
+
+    const uint packed_orm = asuint(sun.transition.z);
+    const uint packed_flg = asuint(sun.transition.w);
+    float4 orm = (packed_orm != 0u) ? unpack_orm_u32(packed_orm) : float4(1.0, (kind > 1.5 ? 0.30 : 0.88), 0.0, (kind > 1.5 ? 0.50 : 0.0));
+
+    if (sample_pbr) {
+        if ((packed_flg & 1u) != 0u) {
+            const float4 tex_orm = pbr_orm_tex.Sample(caster_smp, i.uv);
+            orm = float4(clamp(tex_orm.r, 0.35, 1.0),
+                         clamp(tex_orm.g, 0.08, 0.98),
+                         saturate(tex_orm.b),
+                         saturate(tex_orm.a));
+        }
+        if ((packed_flg & 2u) != 0u) {
+            const float nstr = float((packed_flg >> 8u) & 255u) * (1.0 / 255.0);
+            if (nstr > 0.004) {
+                const float3 tn_s = pbr_normal_tex.Sample(caster_smp, i.uv).xyz * 2.0 - 1.0;
+                N_out = perturb_normal_opengl_y(N_out, i.wpos, i.uv, tn_s, nstr);
+            }
+        }
+    }
+
     // Encode surface tag in w:
     //   0.0         = unlit / sky / water / glass / emissive / HUD (100% untouched)
     //   +0.25..+1.35 = static track or prelit prop (baked vertex luminance for anti-double-darkening)
     //   -1.0        = dynamic matte vehicle/prop (tires, interiors, bumpers)
-    //   -2.0        = dynamic car body / painted metal (sky-driven specular IBL)
+    //   -2.0        = dynamic car body / painted metal
     float w_tag = 1.0;
     if (is_static_track || (kind < 1.5 && is_prelit)) {
         w_tag = is_prelit ? clamp(i.vlum, 0.25, 1.35) : 1.0;
     } else {
         w_tag = (kind > 1.5) ? -2.0 : -1.0;
     }
-    return float4(N_out, w_tag);
+    GbufPixelOut po;
+    po.norm_tag = float4(N_out, w_tag);
+    po.orm_coat = orm;
+    return po;
 }
 
-float4 ps_gbuf(GbufOut i) : SV_Target0 {
-    return gbuf_ps_common(i);
+GbufPixelOut ps_gbuf(GbufOut i) {
+    return gbuf_ps_common(i, false);
 }
 
-float4 ps_gbuf_ate(GbufOut i) : SV_Target0 {
+GbufPixelOut ps_gbuf_ate(GbufOut i) {
     const float a = caster_tex.Sample(caster_smp, i.uv).a;
     if (a < 0.28) discard;
-    return gbuf_ps_common(i);
+    return gbuf_ps_common(i, false);
+}
+
+GbufPixelOut ps_gbuf_pbr(GbufOut i) {
+    return gbuf_ps_common(i, true);
+}
+
+GbufPixelOut ps_gbuf_pbr_ate(GbufOut i) {
+    const float a = caster_tex.Sample(caster_smp, i.uv).a;
+    if (a < 0.28) discard;
+    return gbuf_ps_common(i, true);
 }
 
 // ============================================================================
@@ -249,6 +333,94 @@ float3 multi_bounce_ao(float vis, float3 albedo) {
     const float3 b = -4.7951 * albedo + 0.6417;
     const float3 c =  2.7552 * albedo + 0.6903;
     return max(vis, ((vis * a + b) * vis + c) * vis);
+}
+
+// ============================================================================
+// LAYER 2A: FILAMENT-CALIBRATED GGX PBR BRDF + MULTI-SCATTER + CLEARCOAT + SPECULAR AA
+// ============================================================================
+float D_GGX(float NoH, float a) {
+    const float a2 = a * a;
+    const float f = (NoH * a2 - NoH) * NoH + 1.0;
+    return a2 / max(PI * f * f, 1e-6);
+}
+
+float V_SmithGGXCorrelated(float NoV, float NoL, float a) {
+    const float a2 = a * a;
+    const float ggxV = NoL * sqrt(NoV * NoV * (1.0 - a2) + a2);
+    const float ggxL = NoV * sqrt(NoL * NoL * (1.0 - a2) + a2);
+    return 0.5 / max(ggxV + ggxL, 1e-5);
+}
+
+float3 F_Schlick(float u, float3 f0) {
+    const float f = pow(1.0 - saturate(u), 5.0);
+    return f0 + (1.0 - f0) * f;
+}
+
+// Karis / Fdez-Aguera Analytical Environment BRDF DFG LUT approximation
+float2 env_brdf_approx(float NoV, float rough) {
+    const float4 c0 = float4(-1.0, -0.0275, -0.572, 0.022);
+    const float4 c1 = float4( 1.0,  0.0425,  1.040, -0.040);
+    const float4 r = rough * c0 + c1;
+    const float a004 = min(r.x * r.x, exp2(-9.28 * NoV)) * r.x + r.y;
+    return float2(-1.04, 1.04) * a004 + r.zw;
+}
+
+// Lagarde & de Rousiers 2014 Specular Occlusion (prevents bright sky leaks in wheel wells & roofs!)
+float compute_specular_occlusion(float NoV, float ao_vis, float rough) {
+    return saturate(pow(NoV + ao_vis, exp2(-16.0 * rough - 1.0)) - 1.0 + ao_vis);
+}
+
+// Roughness-filtered Procedural Sky/Horizon/Ground Specular IBL (strictly gated by sky_vis indoors!)
+float3 sample_pbr_env_ibl(float3 R, float rough, float3 sky_zen, float3 sky_hor, float3 grd_col,
+                          float3 L_sun, float3 sun_col, float daylight, float overcast_t, float sky_vis) {
+    const float blur = 0.04 + 0.80 * rough * rough;
+    const float up_t = smoothstep(-blur, blur, R.y);
+    const float zen_t = smoothstep(0.0, 0.72 + blur * 0.4, saturate(R.y));
+    const float3 sky_c = lerp(sky_hor, sky_zen, zen_t);
+    const float3 grd_c = grd_col * lerp(0.85, 0.42, saturate(-R.y * 2.0));
+    float3 env = lerp(grd_c, sky_c, up_t);
+    // Crisp horizon sky band visible on smooth chrome & intact car paint; dissolves on rough dirt/rubber
+    const float hor_band = exp(-abs(R.y) * lerp(14.0, 2.2, rough)) * (1.0 - rough * 0.75);
+    env += sky_hor * hor_band * (daylight > 0.5 ? 0.30 : 0.14);
+    // Subtle grazing sun-disk sky aura on outdoor reflections (strictly masked by sky_vis!)
+    if (daylight > 0.5 && sky_vis > 0.20) {
+        const float rds = saturate(dot(R, L_sun));
+        const float sun_lobe = pow(rds, lerp(48.0, 4.0, rough)) * (1.0 - rough * 0.85) * (1.0 - overcast_t * 0.85);
+        env += sun_col * sun_lobe * 0.45 * sky_vis;
+    }
+    // At very high roughness (dry dirt/hay/rubber), converge smoothly to hemisphere diffuse IBL
+    const float3 hemi_avg = (sky_zen * 0.30 + sky_hor * 0.48 + grd_col * 0.22);
+    return lerp(env, hemi_avg, smoothstep(0.55, 0.96, rough));
+}
+
+// Evaluate direct Filament Cook-Torrance GGX diffuse + specular (with Fdez-Aguera multi-scatter + Clearcoat)
+void eval_filament_direct(float3 N, float3 V, float3 L, float NoV, float NoL,
+                          float3 diffuse_col, float3 F0, float alpha, float coat_alpha,
+                          float clearcoat, float3 energy_comp,
+                          out float3 out_diff, out float3 out_spec) {
+    const float3 H = normalize(L + V);
+    const float NoH = saturate(dot(N, H));
+    const float VoH = saturate(dot(V, H));
+
+    const float D = D_GGX(NoH, alpha);
+    const float Vis = V_SmithGGXCorrelated(NoV, NoL, alpha);
+    const float3 F = F_Schlick(VoH, F0);
+    // Energy-conserving specular (clamped peak prevents single-frame NaN/whiteout on razor grazing dents)
+    float3 fr = min(D * Vis * F * energy_comp, float3(12.0, 12.0, 12.0));
+    float3 fd = (diffuse_col / PI) * (1.0 - F * 0.5);
+
+    if (clearcoat > 0.01) {
+        const float Dc = D_GGX(NoH, coat_alpha);
+        const float Vc = 0.25 / max(VoH * VoH, 0.0625);
+        const float Fc = F_Schlick(VoH, float3(0.04, 0.04, 0.04)).r * clearcoat;
+        const float coat_spec = min(Dc * Vc * Fc, 8.0);
+        const float coat_atten = 1.0 - Fc;
+        out_diff = fd * coat_atten;
+        out_spec = fr * coat_atten + coat_spec;
+    } else {
+        out_diff = fd;
+        out_spec = fr;
+    }
 }
 
 float pcf_tap_bilinear_clamped(Texture2D<float> map, float2 texel_pos, float reference, int2 tmin, int2 tmax) {
@@ -754,10 +926,8 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
     const float4 gb_n = gbuf_normal.Load(int3(spx, 0));
     const float  gb_d = gbuf_depth.Load(int3(spx, 0));
     // Un-captured Sky / Emissive / Water / Glass / Light Cones / HUD -> 100% untouched!
-    if (abs(gb_n.w) < 0.1) return float4(albedo_srgb, 1.0);
-
-    const float z_gb = (gb_d > 1e-5) ? (sun.ray_x.w / max(gb_d - sun.ray_y.w, 1e-7)) : 1e6;
-    if (abs(z_gb - z_c) > max(0.65, z_c * 0.11)) return float4(albedo_srgb, 1.0);
+    // G-Buffer shares exact camera & clip matrices with the main scene (Heuristic #8 removed).
+    if (abs(gb_n.w) < 0.1 || gb_d <= 1e-5) return float4(albedo_srgb, 1.0);
 
     const float2 ndc_xy = position.xy * sun.surface.xy * 2.0 - 1.0;
     const float3 ray = float3(ndc_xy, 1.0);
@@ -770,17 +940,12 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
     float3 N = normalize(gb_n.xyz);
     if (dot(N, V) < 0.0) N = -N;
 
-    // Debug Mode 4: World-Space Normals Audit (proves 100% coverage on cars, hay bales, tires, hills!)
-    if (sun.surface.z >= 3.5 && sun.surface.z < 4.5) {
-        return float4(N * 0.5 + 0.5, 1.0);
-    }
-
     // Fetch shadow mask + run 5x5 Edge-Aware Depth+Normal Cross-Bilateral Denoise on GTAO, Bent Normal, SSGI & Contact!
     const float mscale = max(gi_comp.extra.x, 1.0);
     const int2 max_mask = int2(max(1, int(round((max_scene.x + 1) / mscale)) - 1),
                                max(1, int(round((max_scene.y + 1) / mscale)) - 1));
     const int2 mpx = clamp(int2(position.xy / mscale), int2(0, 0), max_mask);
-    const float4 sm_c = shadow_mask_tex.Load(int3(mpx, 0));
+    float4 sm_c = shadow_mask_tex.Load(int3(mpx, 0));
     const float4 ao_c = ao_mask_tex.Load(int3(mpx, 0));
     const float4 gi_c = gi_mask_tex.Load(int3(mpx, 0));
 
@@ -790,24 +955,23 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
     float  contact_occ = ao_valid ? gi_c.a : 0.0;
     float3 ssgi_lin    = ao_valid ? (gi_c.rgb * 0.5) : float3(0.0, 0.0, 0.0);
 
-    if (ao_valid) {
-        // Strict depth + normal edge-stopping prevents AO/contact halos from bleeding across
-        // hay bale / fence post silhouettes onto distant hills or sky!
+    {
+        // Fast 3x3 Edge-Aware Depth+Normal Cross-Bilateral Upsample & Denoise (half-res mask -> crisp full-res!)
+        // Strict depth + pow(ndot, 4) normal edge-stopping keeps shadow edges & hay bale / fence silhouettes razor-sharp.
         const float z_sigma = min(0.32, max(0.015, z_c * 0.015));
         const float inv_z_sigma = 1.0 / z_sigma;
-        static const float kGauss[5] = { 0.15, 0.60, 1.00, 0.60, 0.15 };
-        float  gtao_sum = ao_c.w, gtao_w = 1.0;
-        float3 bent_sum = ao_c.xyz;
-        float3 ssgi_sum = gi_c.rgb * 0.5;
-        float  cont_sum = gi_c.a, cont_w = 1.0;
+        static const float kGauss3[3] = { 0.55, 1.00, 0.55 };
+        float4 sm_sum   = sm_c * 1e-4;
+        float  sm_w     = 1e-4;
+        float  gtao_sum = gtao_occ * 1e-4, gtao_w = 1e-4;
+        float3 bent_sum = N_bent * 1e-4;
+        float3 ssgi_sum = ssgi_lin * 1e-4;
+        float  cont_sum = contact_occ * 1e-4;
         [unroll]
-        for (int dy = -2; dy <= 2; ++dy) {
+        for (int dy = -1; dy <= 1; ++dy) {
             [unroll]
-            for (int dx = -2; dx <= 2; ++dx) {
-                if (dx == 0 && dy == 0) continue;
+            for (int dx = -1; dx <= 1; ++dx) {
                 const int2 smp_m = clamp(mpx + int2(dx, dy), int2(0, 0), max_mask);
-                const float4 ao_s = ao_mask_tex.Load(int3(smp_m, 0));
-                if (dot(ao_s.xyz, ao_s.xyz) <= 0.04) continue;
                 const int2 smp_s = clamp(int2((float2(smp_m) + 0.5) * mscale), int2(0, 0), max_scene);
                 const float ds = comp_scene_depth.Load(int3(smp_s, 0));
                 if (ds <= 1.0e-5) continue; // explicit sky early-out
@@ -819,24 +983,29 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
                 const float dz = dz_raw * inv_z_sigma;
                 const float ndot = saturate(dot(N, normalize(gbn_s.xyz)));
                 const float nw = ndot * ndot * ndot * ndot; // pow(ndot, 4): zero bleed across 90-deg edges!
-                const float w = kGauss[dx + 2] * kGauss[dy + 2] * exp(-dz * dz) * nw;
+                const float w = kGauss3[dx + 1] * kGauss3[dy + 1] * exp(-dz * dz) * nw;
                 if (w < 1e-4) continue;
-                const float4 gi_s = gi_mask_tex.Load(int3(smp_m, 0));
-                gtao_sum += ao_s.w * w;
-                bent_sum += ao_s.xyz * w;
-                ssgi_sum += (gi_s.rgb * 0.5) * w;
-                gtao_w   += w;
-                if (abs(dx) <= 1 && abs(dy) <= 1) {
+                const float4 sm_s = shadow_mask_tex.Load(int3(smp_m, 0));
+                const float w_sm = (dx == 0 && dy == 0) ? (w * 2.0) : (w * 0.65);
+                sm_sum += sm_s * w_sm;
+                sm_w   += w_sm;
+                const float4 ao_s = ao_mask_tex.Load(int3(smp_m, 0));
+                if (dot(ao_s.xyz, ao_s.xyz) > 0.04) {
+                    const float4 gi_s = gi_mask_tex.Load(int3(smp_m, 0));
+                    gtao_sum += ao_s.w * w;
+                    bent_sum += ao_s.xyz * w;
+                    ssgi_sum += (gi_s.rgb * 0.5) * w;
                     cont_sum += gi_s.a * w;
-                    cont_w   += w;
+                    gtao_w   += w;
                 }
             }
         }
+        sm_c        = sm_sum / sm_w;
         gtao_occ    = gtao_sum / gtao_w;
         const float bl = length(bent_sum);
         N_bent      = (bl > 1e-4) ? (bent_sum / bl) : N;
         ssgi_lin    = min(ssgi_sum / gtao_w, float3(0.30, 0.30, 0.30));
-        contact_occ = cont_sum / cont_w;
+        contact_occ = cont_sum / gtao_w;
     }
 
     const int n_towers = int(round(gi_comp.sky_hor_fog.w));
@@ -854,6 +1023,59 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
     }
 
     // ------------------------------------------------------------------------
+    // LAYER 2A: READ PER-PIXEL PBR ORM + WORLD-SPACE 1K MICRO-DETAIL + KAPLANYAN/HILL SPECULAR AA
+    // ------------------------------------------------------------------------
+    const float4 raw_orm = gbuf_mat.Load(int3(spx, 0));
+    float micro_ao         = clamp(raw_orm.r, 0.35, 1.0);
+    float rough_base       = clamp(raw_orm.g, 0.08, 0.98);
+    const float metallic   = saturate(raw_orm.b);
+    const float clearcoat  = saturate(raw_orm.a);
+
+    // 5K-Crisp Near-Field World-Space Micro-Detail Normal & Roughness Overlay (<35m, terrain/matte props only!)
+    // Strictly gated OFF on car_paint, chrome, and decals (clearcoat < 0.05 && metallic < 0.10 && rough_base >= 0.72).
+    const bool is_horiz = (abs(N.y) >= 0.55);
+    const float2 det_uv = is_horiz ? (world_pos.xz * 0.42) : (float2(world_pos.x + world_pos.z, world_pos.y) * 0.55);
+    const float4 det_s = micro_detail_tex.Sample(micro_detail_smp, det_uv);
+    const float det_fade = (1.0 - smoothstep(14.0, 35.0, z_c)) * smoothstep(0.70, 0.82, rough_base) *
+                           (1.0 - step(0.10, metallic)) * (1.0 - step(0.05, clearcoat)) * step(0.05, gb_n.w);
+    if (det_fade > 0.005) {
+        const float2 dn_xy = (det_s.rg * 2.0 - 1.0) * (0.28 * det_fade);
+        const float3 up_ref = is_horiz ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
+        const float3 t_det = normalize(cross(up_ref, N));
+        const float3 b_det = cross(N, t_det);
+        N = normalize(N + t_det * dn_xy.x + b_det * dn_xy.y);
+        if (dot(N, V) < 0.0) N = normalize(N - V * (dot(N, V) - 0.02));
+        rough_base = clamp(rough_base + (det_s.b - 0.5) * 0.10 * det_fade, 0.78, 0.98);
+        micro_ao = clamp(micro_ao * lerp(1.0, clamp(det_s.a, 0.80, 1.0), det_fade), 0.35, 1.0);
+    }
+
+    // Debug Mode 4: Final World-Space Normals Audit (includes OpenGL +Y normal map + 1K micro-detail!)
+    if (sun.surface.z >= 3.5 && sun.surface.z < 4.5) {
+        return float4(N * 0.5 + 0.5, 1.0);
+    }
+
+    // Kaplanyan & Hill (2016) Geometric Specular Anti-Aliasing (ddx/ddy normal variance -> roughness^2)
+    // Eliminates 1080p & 5K Retina specular fireflies & shimmering on crumpled car creases & dirt ruts!
+    const float3 dndu = ddx(N);
+    const float3 dndv = ddy(N);
+    const float geom_var = 0.25 * (dot(dndu, dndu) + dot(dndv, dndv));
+    const float kernel_r2 = min(2.0 * geom_var, 0.18);
+    const float alpha_raw = rough_base * rough_base;
+    const float alpha = sqrt(clamp(alpha_raw * alpha_raw + kernel_r2, 0.0004, 0.9604));
+    const float roughness = sqrt(alpha);
+    const float coat_rough = sqrt(clamp(0.14 * 0.14 + kernel_r2 * 0.85, 0.014, 0.72));
+    const float coat_alpha = coat_rough * coat_rough;
+
+    // Debug Mode 5: PBR Roughness Audit (clamped perceptual roughness after Specular AA)
+    if (sun.surface.z >= 4.5 && sun.surface.z < 5.5) {
+        return float4(roughness, roughness, roughness, 1.0);
+    }
+    // Debug Mode 6: PBR Metallic Audit (strictly binary chrome/steel=white vs dielectric=black)
+    if (sun.surface.z >= 5.5 && sun.surface.z < 6.5) {
+        return float4(metallic, metallic, metallic, 1.0);
+    }
+
+    // ------------------------------------------------------------------------
     // LAYER 1: SINGLE sRGB -> LINEAR + BAKED TRACK SHADOW UNBAKING (GAP 4 & 11)
     // ------------------------------------------------------------------------
     float3 albedo = srgb_to_linear(albedo_srgb);
@@ -861,18 +1083,20 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
     const float dusk_t     = gi_comp.extra.y;
     const float overcast_t = gi_comp.extra.z;
     const bool is_prelit_surf = (gb_n.w > 0.0);
-    const bool is_car_body    = (gb_n.w < -1.5);
     float baked_macro_ao = 1.0;
     if (is_prelit_surf) {
         const float vlum = clamp(gb_n.w, 0.28, 1.35);
         // Day tracks: lift ~78% of PS2 baked track darkness so new crisp real-time shadows NEVER double-darken.
-        // Night tracks: gentler unbake preserves authored outer berm darkness so distant night hills don't lift!
-        const float unbake_exp = (daylight > 0.5) ? -1.68 : -1.15;
-        const float unbake_max = (daylight > 0.5) ?  3.10 :  1.95;
+        // Night tracks: preserve authored outer-hillside darkness so berms outside stadium pools stay deeply dark!
+        const float unbake_exp = (daylight > 0.5) ? -1.68 : -0.55;
+        const float unbake_max = (daylight > 0.5) ?  3.10 :  1.32;
         const float unbake = pow(max(vlum, 0.28), unbake_exp);
         albedo = min(albedo * clamp(unbake, 0.82, unbake_max), float3(1.12, 1.12, 1.12));
-        baked_macro_ao = lerp(daylight > 0.5 ? 0.82 : 0.72, 1.0, smoothstep(0.28, 0.90, vlum));
+        baked_macro_ao = lerp(daylight > 0.5 ? 0.82 : 0.62, 1.0, smoothstep(0.28, 0.90, vlum));
     }
+
+    const float3 diffuse_col = albedo * (1.0 - metallic);
+    const float3 F0 = lerp(float3(0.04, 0.04, 0.04), max(albedo, float3(0.04, 0.04, 0.04)), metallic);
 
     // ------------------------------------------------------------------------
     // LAYER 3: INDIRECT GI (BENT-NORMAL SKY/DIRT IBL + TOP-DOWN ROOF SKY OCCLUSION + SSGI)
@@ -881,8 +1105,8 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
     const float sky_vis = sample_roof_sky_visibility(world_pos); // GAP 2: ~0.14 under roofs, 1.0 open sky!
 
     const float3 sky_zen = gi_comp.sky_top_amb.rgb * sky_vis;
-    const float3 sky_hor = gi_comp.sky_hor_fog.rgb * lerp(0.52, 1.0, sky_vis);
-    const float3 grd_col = gi_comp.ground_meta.rgb * lerp(0.78, 1.0, sky_vis);
+    const float3 sky_hor = gi_comp.sky_hor_fog.rgb * lerp(0.45, 1.0, sky_vis);
+    const float3 grd_col = gi_comp.ground_meta.rgb * lerp(0.76, 1.0, sky_vis);
 
     // GAP 10: Sample Sky/Horizon/Ground IBL with Bent Normal N_bent!
     const float up_w   = saturate(N_bent.y);
@@ -895,31 +1119,39 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
         : sky_hor;
     const float3 sky_ibl_diff = sky_zen * up_w + hor_dir * hor_w + grd_col * down_w;
 
-    // LAYER 4: INDIRECT SHADOWING (BILATERAL MULTI-BOUNCE GTAO — INDIRECT BUCKET ONLY!)
+    // LAYER 4: INDIRECT SHADOWING (BILATERAL MULTI-BOUNCE GTAO * MICRO-AO — INDIRECT BUCKET ONLY!)
     const float ao_str = (daylight > 0.5) ? 0.85 : 0.90;
-    const float ao_vis = saturate(1.0 - gtao_occ * ao_str) * baked_macro_ao;
+    const float ao_vis = saturate(1.0 - gtao_occ * ao_str) * baked_macro_ao * micro_ao;
     const float3 mb_ao = multi_bounce_ao(ao_vis, saturate(albedo));
 
     // Combine Sky/Ground IBL + Bilateral-Denoised Single-Bounce Colored SSGI (GAP 3)
     const float3 indirect_irrad = sky_ibl_diff * gi_comp.sky_top_amb.w + ssgi_lin * 0.68;
-    const float3 indirect_diff  = albedo * indirect_irrad * mb_ao;
+    const float3 indirect_diff  = diffuse_col * indirect_irrad * mb_ao;
 
-    // GAP 8D & 10: Sky-Driven Grazing Fresnel & Specular IBL (strictly gated by ao_vis * sky_vis!)
-    float3 indirect_spec = float3(0.0, 0.0, 0.0);
+    // LAYER 2A: FILAMENT INDIRECT SPECULAR IBL + FDEZ-AGUERA MULTI-SCATTER + LAGARDE SPECULAR OCCLUSION!
     const float NoV = max(dot(N, V), 1e-4);
-    const float3 R_bent = reflect(-V, N_bent);
-    const float r_up = smoothstep(-0.08, 0.38, R_bent.y);
-    const float3 env_r = lerp(grd_col * 0.55, lerp(sky_hor, sky_zen, saturate(R_bent.y)), r_up);
-    if (is_car_body) {
-        const float3 dndu = ddx(N), dndv = ddy(N);
-        const float curv = saturate((dot(dndu, dndu) + dot(dndv, dndv)) * 2.2);
-        const float fresnel = (0.035 + 0.24 * pow(1.0 - NoV, 4.0)) * (1.0 - curv * 0.65);
-        const float spec_ao = saturate(ao_vis * ao_vis) * sky_vis;
-        indirect_spec = env_r * fresnel * spec_ao * (daylight > 0.5 ? 0.58 : 0.42);
-    } else if (daylight > 0.5) {
-        // Subtle matte-dirt / painted-wood sky grazing Fresnel (prevents flat wallpaper dirt, zero wet plastic!)
-        const float grz = pow(1.0 - NoV, 5.0) * 0.085 * saturate(N_bent.y * 0.7 + 0.3);
-        indirect_spec = env_r * grz * ao_vis * sky_vis;
+    const float2 dfg = env_brdf_approx(NoV, roughness);
+    const float3 energy_comp = 1.0 + F0 * (1.0 / max(dfg.x + dfg.y, 0.05) - 1.0);
+    const float3 spec_brdf_ibl = (F0 * dfg.x + dfg.y) * energy_comp;
+
+    // Blend reflection vector toward bent normal (stronger on rough surfaces) so occluded crevices darken cleanly!
+    const float3 N_refl = normalize(lerp(N, N_bent, lerp(0.35, 0.85, roughness)));
+    const float3 R_ibl = reflect(-V, N_refl);
+    const float3 env_spec = sample_pbr_env_ibl(R_ibl, roughness, sky_zen, sky_hor, grd_col,
+                                               L_sun, gi_comp.sun_col_exp.rgb, daylight, overcast_t, sky_vis);
+
+    // Lagarde Specular Occlusion * Roof Sky Visibility (zero bright sky leaks in wheel wells or Welch roof!)
+    const float spec_occ = compute_specular_occlusion(NoV, ao_vis, roughness) * lerp(0.18, 1.0, sky_vis);
+    // Keep very rough matte dirt/hay/rubber strictly matte (no oily night plastic sheen!)
+    const float rough_ibl_atten = lerp(1.0, (daylight > 0.5 ? 0.42 : 0.18), smoothstep(0.72, 0.92, roughness));
+    float3 indirect_spec = env_spec * spec_brdf_ibl * spec_occ * gi_comp.sky_top_amb.w * rough_ibl_atten;
+
+    if (clearcoat > 0.01) {
+        const float coat_f = (0.04 + 0.96 * pow(1.0 - NoV, 5.0)) * clearcoat;
+        const float coat_so = compute_specular_occlusion(NoV, ao_vis, coat_rough) * sky_vis;
+        const float3 env_coat = sample_pbr_env_ibl(reflect(-V, N), coat_rough, sky_zen, sky_hor, grd_col,
+                                                   L_sun, gi_comp.sun_col_exp.rgb, daylight, overcast_t, sky_vis);
+        indirect_spec = indirect_spec * (1.0 - coat_f) + env_coat * coat_f * coat_so * gi_comp.sky_top_amb.w * 0.85;
     }
 
     // Debug Mode 2: INDIRECT GI ONLY (SUN, FLOODLIGHTS & LOCAL DIRECT LIGHTS 100% OFF!)
@@ -928,9 +1160,11 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
     }
 
     // ------------------------------------------------------------------------
-    // LAYERS 5 & 6: DIRECT LIGHT BUCKET MASKED STRICTLY BY REAL-TIME SHADOWS!
+    // LAYERS 5 & 6: FILAMENT DIRECT PBR (SUN / 4-TOWER NIGHT FLOODLIGHTS / LOCAL LIGHTS)
+    // STRICTLY MASKED BY REAL-TIME SHADOWS!
     // ------------------------------------------------------------------------
-    float3 direct_light = float3(0.0, 0.0, 0.0);
+    float3 direct_diff = float3(0.0, 0.0, 0.0);
+    float3 direct_spec = float3(0.0, 0.0, 0.0);
     const float shadow_str = saturate(sun.surface.w);
 
     if (n_towers >= 2) {
@@ -950,9 +1184,6 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
             const float ndl_tw = saturate(dot(N, L_tw));
             if (ndl_tw <= 0.0) continue;
 
-            // Motivated Inverse-Square Pool Falloff + Downward Stadium Floodlight Cone Weighting!
-            // Carves punchy bright stadium pools near/beneath each real FlareSource pole while letting
-            // unlit infield grass & distant dark corners drop cleanly into deep midnight darks!
             const float r_norm = dist / max(tw.pos_r.w, 16.0);
             const float inv_sq = 1.0 / (1.0 + r_norm * r_norm * 2.55);
             const float cone = smoothstep(0.15, 0.48, L_pt.y);
@@ -960,34 +1191,29 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
 
             const float vis_tw = 1.0 - saturate(max(occ_arr[ti], contact_occ * 0.60) * shadow_str);
             const float3 tw_rad = tw.col_i.rgb * tw.col_i.w * pool_atten * ndl_tw * vis_tw;
-            direct_light += (albedo / PI) * tw_rad;
 
-            // Smooth dual-lobe stadium highlight on car/bus roofs (lifts vehicles off dark dirt!)
-            if (is_car_body) {
-                const float3 H_tw = normalize(L_tw + V);
-                const float NoH = saturate(dot(N, H_tw));
-                const float3 dndu = ddx(N), dndv = ddy(N);
-                const float curv = saturate((dot(dndu, dndu) + dot(dndv, dndv)) * 2.5);
-                const float spec_tw = (pow(NoH, 20.0) * 0.16 + pow(NoH, 6.0) * 0.055) * (1.0 - curv * 0.55);
-                direct_light += tw_rad * spec_tw;
-            }
+            float3 ld, ls;
+            eval_filament_direct(N, V, L_tw, NoV, ndl_tw, diffuse_col, F0, alpha, coat_alpha,
+                                 clearcoat, energy_comp, ld, ls);
+            direct_diff += ld * tw_rad;
+            // Suppress direct specular on very rough unlit/grazing night dirt so pools stay velvety matte!
+            const float rough_tw_spec = lerp(1.0, 0.30, smoothstep(0.75, 0.92, roughness));
+            direct_spec += ls * tw_rad * rough_tw_spec;
         }
     } else {
         // GAP 4 & 8: DAY / DUSK / OVERCAST REAL .GRF SUN DIRECT LIGHT MASKED BY PCSS + CONTACT SHADOWS!
         const float ndl = saturate(dot(N, L_sun));
-        const float raw_occ = max(sm_c.r, contact_occ * 0.90);
-        const float sun_vis = 1.0 - saturate(raw_occ * shadow_str);
-        const float3 sun_rad = gi_comp.sun_col_exp.rgb * gi_comp.sun_dir_int.w;
-        direct_light += (albedo / PI) * sun_rad * ndl * sun_vis;
+        if (ndl > 0.0) {
+            const float raw_occ = max(sm_c.r, contact_occ * 0.90);
+            const float sun_vis = 1.0 - saturate(raw_occ * shadow_str);
+            const float3 sun_rad = gi_comp.sun_col_exp.rgb * gi_comp.sun_dir_int.w * ndl * sun_vis;
 
-        // Curvature-stabilized direct sun sheen on car bodies (smooth highlight roll-off, masked by sun_vis!)
-        if (is_car_body && ndl > 0.0) {
-            const float3 H = normalize(L_sun + V);
-            const float3 dndu = ddx(N), dndv = ddy(N);
-            const float curv = saturate((dot(dndu, dndu) + dot(dndv, dndv)) * 2.5);
-            const float spec_p = lerp(26.0, 10.0, curv);
-            const float spec_sun = pow(saturate(dot(N, H)), spec_p) * lerp(0.20, 0.06, curv) * (1.0 - overcast_t * 0.65);
-            direct_light += sun_rad * ndl * sun_vis * spec_sun;
+            float3 ld, ls;
+            eval_filament_direct(N, V, L_sun, NoV, ndl, diffuse_col, F0, alpha, coat_alpha,
+                                 clearcoat, energy_comp, ld, ls);
+            direct_diff += ld * sun_rad;
+            // Overcast clouds diffuse direct sun specular smoothly
+            direct_spec += ls * sun_rad * (1.0 - overcast_t * 0.65);
         }
     }
 
@@ -1004,19 +1230,24 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
             if (d2 >= rad * rad) continue;
             const float dist = sqrt(max(d2, 0.04));
             const float3 L_d = to_l / dist;
-            // Gentle wrap so tailpipe exhaust flames illuminate both the dirt below & rear bumper edge naturally
             const float ndl_d = saturate(dot(N, L_d) * 0.85 + 0.15);
             const float win = saturate(1.0 - d2 / (rad * rad));
             const float atten = (win * win) / (1.0 + d2 * 0.35);
             const float3 rad_d = dl.col_i.rgb * dl.col_i.w * atten * ndl_d;
-            direct_light += (albedo / PI) * rad_d;
-            if (is_car_body) {
-                const float3 H_d = normalize(L_d + V);
-                direct_light += rad_d * pow(saturate(dot(N, H_d)), 16.0) * 0.12;
-            }
+
+            float3 ld, ls;
+            eval_filament_direct(N, V, L_d, NoV, max(ndl_d, 0.05), diffuse_col, F0, alpha, coat_alpha,
+                                 clearcoat, energy_comp, ld, ls);
+            direct_diff += ld * rad_d;
+            direct_spec += ls * rad_d * 0.75;
         }
     }
 
-    const float3 final_lin = (indirect_diff + indirect_spec + direct_light) * gi_comp.sun_col_exp.w;
+    // Debug Mode 7: PBR SPECULAR ONLY AUDIT (exposes fireflies, embossed decals, wet dirt, indoor sky leaks!)
+    if (sun.surface.z >= 6.5 && sun.surface.z < 7.5) {
+        return float4(soft_hdr_to_srgb((indirect_spec + direct_spec) * gi_comp.sun_col_exp.w), 1.0);
+    }
+
+    const float3 final_lin = (indirect_diff + indirect_spec + direct_diff + direct_spec) * gi_comp.sun_col_exp.w;
     return float4(soft_hdr_to_srgb(final_lin), 1.0);
 }

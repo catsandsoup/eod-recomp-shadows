@@ -48,6 +48,8 @@ SUN_ENTRIES = [
     ("ps_gbuf", "ps"),
     ("vs_gbuf_ate", "vs"),
     ("ps_gbuf_ate", "ps"),
+    ("ps_gbuf_pbr", "ps"),
+    ("ps_gbuf_pbr_ate", "ps"),
     ("vs_sun_receiver", "vs"),
     ("ps_sun_receiver", "ps"),
     ("ps_sun_composite", "ps"),

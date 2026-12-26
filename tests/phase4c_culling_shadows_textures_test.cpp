@@ -438,14 +438,23 @@ void test_realtime_sun_cascades_and_night_atlas() {
     CHECK(!sv_inv);
     CHECK(!should_update_sky_vis(2, {1.0, 2, 1.0}, 1, 0xFFu, svh, sv_inv));
     CHECK(!should_update_sky_vis(3, {1.5, 2, 1.5}, 1, 0xFFu, svh, sv_inv));
-    CHECK(should_update_sky_vis(4, {2.0, 2, 2.0}, 1, 0xFFu, svh, sv_inv));
+    CHECK(should_update_sky_vis(8, {2.0, 2, 2.0}, 1, 0xFFu, svh, sv_inv));
     CHECK(!sv_inv);
-    // Teleport >12m -> instant invalidation even on non-multiple-of-4 frame
-    CHECK(should_update_sky_vis(5, {30.0, 2, 2.0}, 1, 0xFFu, svh, sv_inv));
+    // Teleport >12m -> instant invalidation even on non-multiple-of-8 frame
+    CHECK(should_update_sky_vis(9, {30.0, 2, 2.0}, 1, 0xFFu, svh, sv_inv));
     CHECK(sv_inv);
     // Track generation change -> instant invalidation
-    CHECK(should_update_sky_vis(6, {30.0, 2, 2.0}, 2, 0xFFu, svh, sv_inv));
+    CHECK(should_update_sky_vis(10, {30.0, 2, 2.0}, 2, 0xFFu, svh, sv_inv));
     CHECK(sv_inv);
+
+    // Collision camera-shake resilience: a 25-degree yaw shake + 1.5m jolt MUST NOT trigger cut_invalidated!
+    CascadeHistory ch_shake{};
+    bool shake_cut = false;
+    const Vec3 sun_ref = unit({0.35, 0.85, -0.35});
+    CHECK(should_update_far_cascade(0, {0, 2, 0}, {0, 0, 1}, sun_ref, ch_shake, shake_cut));
+    CHECK(shake_cut);
+    CHECK(!should_update_far_cascade(1, {1.2, 2.3, 0.8}, unit({0.42, 0.05, 0.90}), sun_ref, ch_shake, shake_cut));
+    CHECK(!shake_cut);
 
     // Ortho projection maps world_y = top_y to z=0.0 and lower roofs to deeper z (LESS_EQUAL keeps highest roof!)
     const float id_m[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};

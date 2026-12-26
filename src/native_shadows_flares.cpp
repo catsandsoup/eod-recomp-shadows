@@ -74,6 +74,8 @@ void f_0034C930(void);  // RenderQueueEndFrame()
 void f_0034C860(void);  // RenderQueueFlush()
 void f_002E7368(void);  // EffectsPostFlush(0)
 void f_00304D50(void);  // FlareRender()
+void f_0035DEE0(void);  // VIF1 DMA packet reserve(qwc) -> ptr
+void f_0035CBB8(void);  // VIF1 DMA packet commit(qwc) -> ok
 }
 
 namespace {
@@ -532,23 +534,37 @@ void flare_render() {
     set(29, (int32_t)(sp + 0x130));
 }
 
-// ---- 0x20F2D8 ViewportRenderFinish() (P8 split-screen flare parity) ----------------------------
+inline void emit_viewport_finish_marker() {
+    if (!native::enabled() || diff_on()) return;
+    set(4, 1);
+    call(f_0035DEE0, 0x20F3F4);
+    const uint32_t tag = reg(2);
+    if (tag) {
+        MEM_SW(tag + 0, 0x10000000u);
+        MEM_SW(tag + 4, 0u);
+        MEM_SW(tag + 8, native::kViewportFinishNop);
+        MEM_SW(tag + 12, 0u);
+        set(4, 1);
+        call(f_0035CBB8, 0x20F3F4);
+        if (reg(2)) native::ee_viewport_finish(tag);
+    }
+}
+
+// ---- 0x20F2D8 ViewportRenderFinish() (P8 split-screen flare parity + deterministic PBR/GI viewport end) ----
 // Original skips 0x304D50 when *(0x3D1A74) (viewport count) != 1. With SplitScreenParity (and not
 // under EOD_DIFF), we also run 0x304D50 for each split-screen viewport.
+// For ALL native race viewports (1P, 2P, 4P), emits kViewportFinishNop strictly AFTER all 3D geometry,
+// vehicles, props, water, particles, and flares submit, and strictly BEFORE post-flare cockpit/HUD draws.
 void viewport_render_finish_parity() {
     const int32_t views = lw(kViewCount);
-    const bool lift = split_parity() && !diff_on() && views >= 2;
-    if (!lift) {
+    const bool use_decompiled = !diff_on() && (native::enabled() || (split_parity() && views >= 2));
+    if (!use_decompiled) {
         f_0020F2D8_orig();
         if (g_config.remaster_engine) {
             remaster::ee_end_frame(native::environment_override());
         }
         return;
     }
-    // Run the exact original function; since views >= 2, it skips 0x304D50, so we invoke 0x304D50
-    // right after its flush if we want flares in split-screen. Better: run the exact body with the
-    // single-viewport check lifted so 0x304D50 runs BEFORE the post-flare display objects (0x495CAC)
-    // and BEFORE RenderFlagClear(2)!
     const uint64_t saved_ra = reg64(31);
     const uint32_t sp = reg(29) - 0x70;
     set(29, (int32_t)sp);
@@ -590,11 +606,19 @@ void viewport_render_finish_parity() {
     call(f_0020F0D8, 0x20F3C4);
     call(f_0034C930, 0x20F3CC);
     call(f_0034C860, 0x20F3D4);
+    // Snapshot the exact active 3D race viewport camera & surface BEFORE 2D flare/particle state runs!
+    if (!diff_on()) native::ee_viewport_3d_snapshot();
     set(4, 0);
     call(f_002E7368, 0x20F3DC);
 
-    // P8: always run FlareRender (0x304D50), lifting the PS2 single-viewport check
-    call(f_00304D50, 0x20F3F0);
+    // P8: run FlareRender (0x304D50) in 1P always and in 2P-4P when split_parity is on
+    if (nviews == 1 || split_parity()) {
+        call(f_00304D50, 0x20F3F0);
+    }
+
+    // Explicit deterministic 3D viewport end: flushes opaque geometry, executes GI+Shadows+PBR Composite,
+    // then drains deferred PASS_PARTICLE + PASS_FLARE queue — strictly BEFORE post-flare cockpit/HUD objects!
+    emit_viewport_finish_marker();
 
     for (int32_t i = 0; i < lw(0x495CAC); i++) {
         const uint32_t list = lwu(0x495CB4);

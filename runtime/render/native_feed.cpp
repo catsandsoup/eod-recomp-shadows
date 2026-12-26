@@ -432,6 +432,7 @@ struct SmallPacketMap {
 };
 SmallPacketMap<CustomWorldDraw> g_custom_world_packets;
 SmallPacketMap<WorldSubmission> g_cooked_world_packets;
+SmallPacketMap<Packet> g_viewport_finish_packets;
 SmallPacketMap<SceneClear> g_scene_clear_packets;
 SmallPacketMap<DisplayCopy> g_display_copy_packets;
 SmallPacketMap<ShadowPass> g_shadow_pass_packets;
@@ -1300,18 +1301,33 @@ void ee_environment_world(bool drawing) {
 #endif
 }
 
+static bool g_has_submit_pass_override = false;
+static RenderPassTag g_submit_pass_override = RenderPassTag::PASS_PROP;
+
+void ee_set_submit_pass_override(RenderPassTag tag) {
+    g_submit_pass_override = tag;
+    g_has_submit_pass_override = true;
+}
+void ee_clear_submit_pass_override() { g_has_submit_pass_override = false; }
+bool ee_get_submit_pass_override(RenderPassTag &out_tag) {
+    if (!g_has_submit_pass_override) return false;
+    out_tag = g_submit_pass_override;
+    return true;
+}
+
 void ee_frame_begin() {
     if (!enabled()) return;
     roll(kernel_vblank_count());
 }
 
-void ee_object(uint32_t batch) {
+void ee_object(uint32_t batch, RenderPassTag pass_tag) {
     if (!enabled()) return;
     const uint64_t vb = kernel_vblank_count();
     if (g_frame_vb == ~0ull) roll(vb);
     const scene_tap::Object *o = scene_tap::last_object();
     Packet &p = g_current;
     std::memset(&p, 0, sizeof p);
+    p.pass_tag = pass_tag;
     p.frame = g_frame_vb;  // frames run from one FrameBegin in a new vblank to the next (as EOD_RENDER_TRACE)
     p.serial = g_serial++;
     p.batch = batch;
@@ -1363,6 +1379,8 @@ void ee_packet_reserved(uint32_t addr, uint32_t qwc, uint32_t ra, const SceneCle
         g_custom_world_packets.erase_overlap(addr, end, [](const CustomWorldDraw &) { return 16u; });
     if (!g_cooked_world_packets.empty())
         g_cooked_world_packets.erase_overlap(addr, end, [](const WorldSubmission &) { return 16u; });
+    if (!g_viewport_finish_packets.empty())
+        g_viewport_finish_packets.erase_overlap(addr, end, [](const Packet &) { return 16u; });
     if (!g_scene_clear_packets.empty())
         g_scene_clear_packets.erase_overlap(addr, end, [](const SceneClear &sc) {
             return (scene_clear_qwc(sc) + 1u) * 16u;
@@ -1477,6 +1495,7 @@ void ee_cooked_world(uint32_t tag, uint32_t pass, uint32_t event_mask) {
     std::memset(p.model, 0, sizeof p.model);
     p.model[0] = p.model[5] = p.model[10] = 1.0f;
     p.kind = KIND_WORLD;
+    p.pass_tag = RenderPassTag::PASS_TRACK;
     p.pass = pass;
     p.frame = g_frame_vb;
     p.serial = g_serial++;
@@ -1508,6 +1527,57 @@ void vif_cooked_world(uint32_t tag) {
     post(CMD_COOKED_WORLD, &cmd, sizeof cmd);
 }
 
+static Packet g_viewport_3d_snap{};
+static bool g_viewport_3d_snap_valid = false;
+
+void ee_viewport_3d_snapshot() {
+    if (!enabled()) return;
+    roll(kernel_vblank_count());
+    Packet &p = g_viewport_3d_snap;
+    std::memset(&p, 0, sizeof p);
+    p.kind = KIND_WORLD;
+    p.pass_tag = RenderPassTag::PASS_TRACK;
+    p.frame = g_frame_vb;
+    p.serial = g_serial++;
+    p.model[0] = p.model[5] = p.model[10] = 1.0f;
+    fill_camera(p);
+    // Authoritative EE directional sun light vector (0x4CD2E8, downward in EoD +Y-UP world space).
+    p.light[0] = rf(0x004CD2E8u);
+    p.light[1] = rf(0x004CD2ECu);
+    p.light[2] = rf(0x004CD2F0u);
+    p.light[3] = 1.0f;
+    p.world_surface = {
+        (ee_r32(0x4D8B90) & 0x1FF) * 32,
+        (ee_r32(0x4D8B98) >> 6) & 0x3F,
+        ee_r32(0x4D8B94) & 0x3F,
+        0,
+        (ee_r32(0x4D8BD0) & 0x1FF) * 32,
+        (ee_r32(0x4D8BD4) & 0xF) | 0x30,
+        {int32_t(ee_r32(0x4D8B9C) & 0x7FF), int32_t(ee_r32(0x4D8BA4) & 0x7FF),
+         int32_t(ee_r32(0x4D8BA0) & 0x7FF), int32_t(ee_r32(0x4D8BA8) & 0x7FF)},
+        0x6BFF, 0x71FF,
+    };
+    g_viewport_3d_snap_valid = true;
+}
+
+void ee_viewport_finish(uint32_t tag) {
+    if (!enabled()) return;
+    if (!g_viewport_3d_snap_valid) ee_viewport_3d_snapshot();
+    Packet p = g_viewport_3d_snap;
+    g_viewport_3d_snap_valid = false;
+    FeedLock lock;
+    g_viewport_finish_packets.insert_or_assign(tag, p);
+}
+
+void vif_viewport_finish(uint32_t tag) {
+    Packet p{};
+    {
+        FeedLock lock;
+        if (!g_viewport_finish_packets.take(tag, [](const Packet &) { return true; }, p)) return;
+    }
+    post(CMD_VIEWPORT_FINISH, &p, sizeof p);
+}
+
 void ee_custom_world(uint32_t tag, std::shared_ptr<const eod::vfs::CustomMap> map) {
     static std::weak_ptr<const eod::vfs::CustomMap> last_map;
     static uint32_t mesh_id;
@@ -1518,6 +1588,7 @@ void ee_custom_world(uint32_t tag, std::shared_ptr<const eod::vfs::CustomMap> ma
     if (enabled()) roll(kernel_vblank_count());
     Packet p{};
     p.kind = KIND_WORLD;
+    p.pass_tag = RenderPassTag::PASS_TRACK;
     p.mesh = mesh_id;
     p.frame = g_frame_vb;
     p.serial = g_serial++;
@@ -2164,6 +2235,7 @@ void ee_water_begin(uint32_t surface) {
     std::memset(&p, 0, sizeof p);
     read_matrix_packet(MEM_LW(0x4D7C48), p);  // the matrix packet in effect (0x35E018)
     p.kind = KIND_WATER;
+    p.pass_tag = RenderPassTag::PASS_WATER;
     p.frame = g_frame_vb;
     p.serial = g_serial++;
     p.batch = surface;
@@ -2348,6 +2420,7 @@ void ee_shadow_batch(uint32_t batch, uint32_t pass, uint32_t clip_flag, uint32_t
     const uint32_t mp = (mat_pkt == 0xFFFFFFFFu) ? MEM_LW(0x4D7C48) : mat_pkt;
     read_matrix_packet(mp, p);
     p.kind = KIND_SHADOW;
+    p.pass_tag = RenderPassTag::PASS_SHADOW;
     p.frame = g_frame_vb;
     p.serial = g_serial++;
     p.batch = batch;
@@ -2389,6 +2462,7 @@ void ee_flare_begin(uint32_t tex_slot) {
     std::memset(&p, 0, sizeof p);
     read_matrix_packet(MEM_LW(0x4D7C48), p);
     p.kind = KIND_FLARE;
+    p.pass_tag = RenderPassTag::PASS_FLARE;
     p.frame = g_frame_vb;
     p.serial = g_serial++;
     p.batch = tex_slot;
@@ -2452,6 +2526,7 @@ void ee_particle_begin(float scale) {
     std::memset(&p, 0, sizeof p);
     p.model[0] = p.model[5] = p.model[10] = 1.0f;  // world space (VU1 0x08E0 uses view-proj vf2..vf5)
     p.kind = KIND_PARTICLE;
+    p.pass_tag = RenderPassTag::PASS_PARTICLE;
     p.frame = g_frame_vb;
     p.serial = g_serial++;
     p.itop = 0x280;
@@ -2547,6 +2622,7 @@ void ee_sprite_begin(int32_t grid_size) {
     std::memset(&p, 0, sizeof p);
     p.model[0] = p.model[5] = p.model[10] = 1.0f;  // world space (VU1 0x01B8/0x05E0 uses view-proj vf2..vf5)
     p.kind = KIND_SPRITE;
+    p.pass_tag = RenderPassTag::PASS_PARTICLE;
     p.pass = grid_size == 64 ? 8u : grid_size == 16 ? 4u : grid_size == 4 ? 2u : 1u;  // atlas grid dim (Modern VFX)
     p.frame = g_frame_vb;
     p.serial = g_serial++;
@@ -2651,6 +2727,7 @@ void ee_imm_begin(bool cockpit, bool hud) {
     std::memset(&p, 0, sizeof p);
     read_matrix_packet(MEM_LW(0x4D7C48), p);
     p.kind = cockpit ? KIND_COCKPIT : hud ? KIND_HUD : KIND_IMMEDIATE;
+    p.pass_tag = (cockpit || hud) ? RenderPassTag::PASS_HUD : RenderPassTag::PASS_PARTICLE;
     p.frame = g_frame_vb;
     p.serial = g_serial++;
     p.itop = 0x280;
@@ -2787,6 +2864,7 @@ void ee_sphere_imm(uint32_t buf_obj, uint32_t ref_qword) {
     Packet pkt{};
     read_matrix_packet(MEM_LW(0x4D7C48), pkt);
     pkt.kind = KIND_IMMEDIATE;
+    pkt.pass_tag = RenderPassTag::PASS_PARTICLE;
     pkt.frame = g_frame_vb;
     pkt.serial = g_serial++;
     pkt.batch = buf;

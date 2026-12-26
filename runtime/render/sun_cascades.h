@@ -188,13 +188,15 @@ inline bool should_update_far_cascade(uint64_t pass_index, Vec3 cam_pos, Vec3 ca
         const double dist2 = dot(dp, dp);
         const double fdot = dot(fwd_u, hist.cam_fwd);
         const double sdot = dot(sun_u, hist.sun_dir);
-        if (dist2 > 100.0 || fdot < 0.70710678 || sdot < 0.9995) force = true;
+        // Ignore collision camera shake (<12m delta, <60 deg yaw); only force rebuild on true camera cuts/teleports.
+        if (dist2 > 144.0 || fdot < 0.50 || sdot < 0.998) force = true;
         if (view_sc && (view_sc[0] != hist.sc[0] || view_sc[1] != hist.sc[1] ||
                         view_sc[2] != hist.sc[2] || view_sc[3] != hist.sc[3]))
             force = true;
     }
     out_cut_invalidated = force;
     const bool update = force || ((pass_index & 1ull) == 0ull);
+    hist.valid = true;
     hist.cam_pos = cam_pos;
     hist.cam_fwd = fwd_u;
     hist.sun_dir = sun_u;
@@ -306,7 +308,7 @@ inline bool should_update_sky_vis(uint64_t pass_index, Vec3 cam_pos, uint64_t tr
         if (dx * dx + dy * dy + dz * dz > 144.0) force = true; // >12m teleport/cut
     }
     out_invalidated = force;
-    const bool update = force || ((pass_index & 3ull) == 0ull);
+    const bool update = force || ((pass_index & 7ull) == 0ull);
     if (update) {
         hist.valid = true;
         hist.cam_pos = cam_pos;

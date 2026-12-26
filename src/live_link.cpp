@@ -2270,6 +2270,18 @@ void execute_on_ee(const std::shared_ptr<PendingReq> &pr) {
         r["suppressed_ps2_shadows"] = st.suppressed_ps2_shadows;
         r["suppressed_fake_shadows"] = st.suppressed_fake_shadows;
         r["cpu_ms"] = st.cpu_ms;
+        r["pbr_executed_last"] = st.pbr_executed_last;
+        r["pbr_frames"] = st.pbr_frames;
+        r["revert_frames"] = st.revert_frames;
+        r["deferred_fx_draws"] = st.deferred_fx_draws;
+        r["opaque_casters_last"] = st.opaque_casters_last;
+        Json pc = Json::object();
+        static constexpr const char *kPassNames[] = {
+            "PASS_TRACK", "PASS_VEHICLE", "PASS_PROP", "PASS_WATER", "PASS_SKY",
+            "PASS_SHADOW", "PASS_PARTICLE", "PASS_FLARE", "PASS_HUD"
+        };
+        for (size_t i = 0; i < 9; ++i) pc[kPassNames[i]] = st.pass_counts[i];
+        r["pass_counts"] = std::move(pc);
         finish_req(pr, std::move(r));
         return;
     }
@@ -2983,6 +2995,18 @@ void execute_on_ee(const std::shared_ptr<PendingReq> &pr) {
             {"suppressed_ps2_shadows", st.suppressed_ps2_shadows},
             {"suppressed_fake_shadows", st.suppressed_fake_shadows},
             {"cpu_ms", st.cpu_ms},
+            {"pbr_executed_last", st.pbr_executed_last},
+            {"pbr_frames", st.pbr_frames},
+            {"revert_frames", st.revert_frames},
+            {"deferred_fx_draws", st.deferred_fx_draws},
+            {"opaque_casters_last", st.opaque_casters_last},
+            {"pass_counts", {
+                {"PASS_TRACK", st.pass_counts[0]}, {"PASS_VEHICLE", st.pass_counts[1]},
+                {"PASS_PROP", st.pass_counts[2]}, {"PASS_WATER", st.pass_counts[3]},
+                {"PASS_SKY", st.pass_counts[4]}, {"PASS_SHADOW", st.pass_counts[5]},
+                {"PASS_PARTICLE", st.pass_counts[6]}, {"PASS_FLARE", st.pass_counts[7]},
+                {"PASS_HUD", st.pass_counts[8]}
+            }},
         };
         if (g_ram) {
             r["env"] = {

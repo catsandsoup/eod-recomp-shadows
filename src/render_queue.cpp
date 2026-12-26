@@ -116,6 +116,7 @@ inline void set_f(int f, uint32_t bits) { g_ee.fpr[f].u = bits; }
 struct DrawRecord {
     uint32_t batch, clip, matrix, material;
     uint64_t livery_id = 0;
+    native::RenderPassTag pass_tag = native::RenderPassTag::PASS_PROP;
 };
 
 struct OverflowRecord {
@@ -160,8 +161,9 @@ struct OverflowQueue {
 
 // The EE thread owns both sets. Set 0 may flush immediately while set 1 still holds layer 9.
 std::array<OverflowQueue, 2> g_overflow;
-// Host-side livery tag per guest pool slot (0..0xBFF); never touches guest RAM (EOD_DIFF parity).
+// Host-side livery & explicit RenderPassTag per guest pool slot (0..0xBFF); never touches guest RAM (EOD_DIFF parity).
 std::array<uint64_t, 0xC00> g_pool_livery{};
+std::array<native::RenderPassTag, 0xC00> g_pool_pass_tag{};
 
 bool adaptive_enabled() {
     // A watched outer call can run the generated queue, and diff snapshots restore only guest state.
@@ -274,7 +276,8 @@ void submit_model() {
 // ---------------------------------------------------------------------------------------------
 // 0x34B140 RenderQueueAppendBatches(model, matrix_packet, material, clip; f12 depth)
 void queue_record(uint32_t batch, uint32_t bucket, uint32_t set_offset, uint32_t matrix,
-                  uint32_t clip, uint64_t material, uint32_t material_ra, uint64_t livery_id = 0) {
+                  uint32_t clip, uint64_t material, uint32_t material_ra, uint64_t livery_id,
+                  native::RenderPassTag pass_tag) {
     // ModelLoad (0x34BB10) passes batch+8 to the per-instance texture remap
     // (0x34B448), so the authoritative livery alias is present even on
     // detached/deformed panels. The VU program alone also draws detail maps.
@@ -298,11 +301,12 @@ void queue_record(uint32_t batch, uint32_t bucket, uint32_t set_offset, uint32_t
         sw(rec + 0x0C, matrix);
         sw(rec + 0x10, material_packet());
         g_pool_livery[n] = livery_id;
+        g_pool_pass_tag[n] = pass_tag;
         const uint32_t head = kBuckets + set_offset + bucket * 4;
         sw(rec + 0x04, lwu(head));
         sw(head, rec);
     } else if (OverflowQueue *queue = overflow_queue(set_offset); queue && bucket < kBucketsPerSet) {
-        queue->append(bucket, {batch, clip, matrix, material_packet(), livery_id});
+        queue->append(bucket, {batch, clip, matrix, material_packet(), livery_id, pass_tag});
         sw(kPoolCount, n + 1);
     }
 }
@@ -345,6 +349,15 @@ void append_batches() {
     const bool flush_now = ((int64_t)open ^ 1) != 0;  // no frame open: draw at once
     // Covers intact car bodies AND detached 'Panl' debris submitted through 0x34BDA8 -> 0x34B140.
     const uint64_t livery_id = native_garage::appearance_for_submission(native::resolve_model_livery(static_cast<uint32_t>(model)));
+    // Explicit game-logic pass tagging: caller scope (e.g. SkyDraw -> PASS_SKY) takes priority;
+    // otherwise vehicle models (bound vehicle livery or car dent/bone material packet) -> PASS_VEHICLE,
+    // track/event props -> PASS_PROP. Never inferred from VU1 program or GS flags!
+    native::RenderPassTag model_pass_tag = native::RenderPassTag::PASS_PROP;
+    if (!native::ee_get_submit_pass_override(model_pass_tag)) {
+        model_pass_tag = (livery_id != 0 || material != 0xFFFFFFFFFFFFFFFFull)
+                             ? native::RenderPassTag::PASS_VEHICLE
+                             : native::RenderPassTag::PASS_PROP;
+    }
 
     for (int32_t i = 0; i < lw(header); i++) {
         const uint32_t batch = lwu(lwu(header + 4) + (uint32_t)i * 4);
@@ -353,12 +366,12 @@ void append_batches() {
             const uint32_t keys = lwu(lwu(kModelTable) + (uint32_t)((int32_t)model * 0x14) + 0x10);
             const int32_t key = lw(keys + (uint32_t)i * 4);
             note_distance(key, depth, batch, 0x34B284);
-            queue_record(batch, (uint32_t)key + 1, set_offset, matrix, clip, material, 0x34B2CC, livery_id);
+            queue_record(batch, (uint32_t)key + 1, set_offset, matrix, clip, material, 0x34B2CC, livery_id, model_pass_tag);
             if (duplicate) {
                 set(4, (int32_t)batch);
                 call(f_0035DF40, 0x34B320);
                 if (reg64(2) != 0) {
-                    queue_record(batch, lwu(kSpecialKey) + 1, set_offset, matrix, clip, material, 0x34B380, livery_id);
+                    queue_record(batch, lwu(kSpecialKey) + 1, set_offset, matrix, clip, material, 0x34B380, livery_id, model_pass_tag);
                     note_distance(lw(kSpecialKey), depth, batch, 0x34B3CC);
                 }
             }
@@ -389,10 +402,14 @@ void submit_model_key() {
     const uint32_t matrix_packet = reg(2);
 
     const uint64_t livery_id = native_garage::appearance_for_submission(native::resolve_model_livery(static_cast<uint32_t>(model)));
+    native::RenderPassTag model_pass_tag = native::RenderPassTag::PASS_PROP;
+    if (!native::ee_get_submit_pass_override(model_pass_tag)) {
+        model_pass_tag = (livery_id != 0) ? native::RenderPassTag::PASS_VEHICLE : native::RenderPassTag::PASS_PROP;
+    }
     for (int32_t i = 0; i < lw(header); i++) {
         const uint32_t batch = lwu(lwu(header + 4) + (uint32_t)i * 4);
         queue_record(batch, key + 1, lwu(kSetOpen) << 11, matrix_packet, lwu(clip),
-                     0xFFFFFFFFFFFFFFFFull, 0, livery_id);
+                     0xFFFFFFFFFFFFFFFFull, 0, livery_id, model_pass_tag);
         IRQ_CHECK();
     }
     const int32_t open = lw(kSetOpen);
@@ -495,7 +512,7 @@ void emit_record(DrawRecord record, int32_t key, int32_t layer) {
                 }
             }
         }
-        native::ee_object(record.batch);
+        native::ee_object(record.batch, record.pass_tag);
     }
     set(4, (int32_t)record.clip);
     call(f_00365288, 0x34B0B4);
@@ -545,11 +562,15 @@ void flush() {
             const uint32_t pool_base = lwu(kPool);
             for (uint32_t rec = lwu(head); rec != 0; rec = lwu(rec + 4)) {
                 uint64_t livery_id = 0;
+                native::RenderPassTag pass_tag = native::RenderPassTag::PASS_PROP;
                 if (rec >= pool_base && (rec - pool_base) % kRecordSize == 0) {
                     const uint32_t idx = (rec - pool_base) / kRecordSize;
-                    if (idx < g_pool_livery.size()) livery_id = g_pool_livery[idx];
+                    if (idx < g_pool_livery.size()) {
+                        livery_id = g_pool_livery[idx];
+                        pass_tag = g_pool_pass_tag[idx];
+                    }
                 }
-                emit_record({lwu(rec), lwu(rec + 0x08), lwu(rec + 0x0C), lwu(rec + 0x10), livery_id},
+                emit_record({lwu(rec), lwu(rec + 0x08), lwu(rec + 0x0C), lwu(rec + 0x10), livery_id, pass_tag},
                             key, (int32_t)layer);
             }
             call(f_0034F888, 0x34B0D0);

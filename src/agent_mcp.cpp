@@ -1893,8 +1893,8 @@ void Agent::add_tools() {
              return r;
          }},
         {"puppet_render",
-         "Control real-time shadow sun direction (presets: noon, sunset, dusk, grazing, auto, or custom angles/dir) and shadow debug mode (0=Final, 1=Cascade/AO Mask, 2=Contact+GTAO, 3=Stock PS2 A/B).",
-         R"j({"sun_preset":{"type":"string","enum":["noon","sunset","dusk","grazing","auto"]},"sun_enabled":{"type":"boolean"},"azimuth_deg":{"type":"number"},"elevation_deg":{"type":"number"},"dir":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"debug_mode":{"type":"integer","minimum":0,"maximum":3}})j",
+         "Control real-time shadow sun direction (presets: noon, sunset, dusk, grazing, auto, or custom angles/dir) and shadow/PBR debug mode (0=Final PBR+GI, 1=Cascade/AO Mask, 2=Indirect GI Only, 3=Stock PS2 A/B, 4=Normals, 5=Roughness, 6=Metallic, 7=Specular Only).",
+         R"j({"sun_preset":{"type":"string","enum":["noon","sunset","dusk","grazing","auto"]},"sun_enabled":{"type":"boolean"},"azimuth_deg":{"type":"number"},"elevation_deg":{"type":"number"},"dir":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"debug_mode":{"type":"integer","minimum":0,"maximum":7}})j",
          {},
          [this](const Json &a) {
              Json out = {{"ok", true}};

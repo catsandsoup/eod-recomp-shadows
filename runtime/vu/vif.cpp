@@ -516,6 +516,7 @@ size_t run(Vif &v, const uint32_t *w, size_t n) {
             if (v.n == 1) {
                 if (c == native::kCustomWorldNop) native::vif_custom_world(g_vif1_dma_tag);
                 else if (c == native::kCookedWorldNop) native::vif_cooked_world(g_vif1_dma_tag);
+                else if (c == native::kViewportFinishNop) native::vif_viewport_finish(g_vif1_dma_tag);
             }
             break;
         case 0x01: v.cycle = imm; break;  // STCYCL

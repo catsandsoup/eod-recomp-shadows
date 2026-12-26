@@ -15,6 +15,7 @@
 #include "lod_thresholds.h"
 #include "match_rules.h"
 #include "native_garage.h"
+#include "render/native_renderer.h"
 #include "visual_car_list.h"
 
 extern "C" void f_0021ABF8_orig();
@@ -258,6 +259,20 @@ extern "C" void f_0021C6E0() {
 }
 extern "C" void f_00218E68() {
     sync_all_car_lods_if_needed();
+    // Explicit game-logic pass tagging: every model submitted by VisualCarDrawAll (cars, wheels,
+    // drivers, interiors, roofs, buses) is unambiguously PASS_VEHICLE at the call site.
+    struct VehiclePassScope {
+        bool had_prev = false;
+        native::RenderPassTag prev = native::RenderPassTag::PASS_PROP;
+        VehiclePassScope() {
+            had_prev = native::ee_get_submit_pass_override(prev);
+            native::ee_set_submit_pass_override(native::RenderPassTag::PASS_VEHICLE);
+        }
+        ~VehiclePassScope() {
+            if (had_prev) native::ee_set_submit_pass_override(prev);
+            else native::ee_clear_submit_pass_override();
+        }
+    } vehicle_pass_scope;
     if (visual_car_adaptive_enabled() && eod_visual_car_batch_owner_slot(arg_u32(0))) {
         f_00218E68_orig();
         return;

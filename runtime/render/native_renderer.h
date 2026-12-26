@@ -47,12 +47,27 @@ bool toggle_look();
 bool look_modern();
 bool sun_cascades_enabled();  // opt-in for the validated ordered scene path
 
+// Explicit compile-time render-pass contract: every game-logic draw site MUST pass a non-defaulted
+// RenderPassTag so native_renderer.cpp NEVER guesses draw roles from GS registers, matrices, or blend bits.
+enum class RenderPassTag : uint32_t {
+    PASS_TRACK    = 0,  // Track terrain, cooked world, static environment (src/native_world.cpp)
+    PASS_VEHICLE  = 1,  // Player & AI cars, wheels, deformed bodies (src/render_queue.cpp)
+    PASS_PROP     = 2,  // Dynamic/breakable track props, hay bales, barriers (src/render_queue.cpp)
+    PASS_WATER    = 3,  // WaterDraw 0x325728 (src/native_world.cpp)
+    PASS_SKY      = 4,  // Sky dome / horizon backdrop (src/native_world.cpp)
+    PASS_SHADOW   = 5,  // Legacy PS2 shadow volume (bypassed when Plume GI+PBR runs)
+    PASS_PARTICLE = 6,  // Particles, sparks, dust, smoke sprites (src/native_effects_imm.cpp)
+    PASS_FLARE    = 7,  // Stadium/sun/bus flares (src/native_shadows_flares.cpp)
+    PASS_HUD      = 8,  // 2D HUD, cockpit, menus — strict bit-exact bypass (src/native_effects_imm.cpp)
+    PASS_COUNT    = 9
+};
+
 // Live QA lab hooks for Native Plume Classic real-time shadows (zero remaster/modern coupling).
 struct ShadowLabStats {
     uint64_t passes = 0;
     uint64_t frame = 0;
     uint32_t width = 0, height = 0, resolution = 0;
-    int debug_mode = 0; // 0=Final, 1=Cascade/AO Debug Mask, 2=Contact+GTAO Only, 3=Stock PS2 Classic A/B
+    int debug_mode = 0; // 0=Final PBR+GI, 1=Cascade/AO Mask, 2=Indirect GI Only, 3=Stock PS2 A/B, 4=Normals, 5=Roughness, 6=Metallic, 7=Specular Only
     bool is_day = true;
     bool cut_invalidated = false;
     bool far_updated = true;
@@ -63,6 +78,13 @@ struct ShadowLabStats {
     uint64_t suppressed_ps2_shadows = 0;
     uint64_t suppressed_fake_shadows = 0;
     double cpu_ms = 0.0;
+    // Dynamic soak telemetry: proves zero PBR reversions across collisions, AI pileups & sectors.
+    bool pbr_executed_last = false;
+    uint64_t pbr_frames = 0;
+    uint64_t revert_frames = 0;
+    uint32_t deferred_fx_draws = 0;
+    uint32_t opaque_casters_last = 0;
+    uint32_t pass_counts[static_cast<size_t>(RenderPassTag::PASS_COUNT)] = {};
 };
 void shadow_debug_set(int mode);
 int shadow_debug_get();
@@ -84,9 +106,13 @@ const editor_environment::Override *environment_override();
 void ee_environment_world(bool drawing);
 
 // ---- EE thread (src/render_queue.cpp) -------------------------------------------------------
-void ee_frame_begin();                // RenderQueueBeginFrame
-void ee_object(uint32_t batch);       // after scene_tap::object, before EmitBatch (0x35CB88)
-void ee_object_end();                 // after EmitBatch
+void ee_frame_begin();                                       // RenderQueueBeginFrame
+void ee_object(uint32_t batch, RenderPassTag pass_tag);      // NON-DEFAULTED compile-time pass contract!
+void ee_object_end();                                        // after EmitBatch
+// Explicit caller pass-tag scope for game-logic draw functions calling RenderQueueSubmitModel (e.g. SkyDraw -> PASS_SKY).
+void ee_set_submit_pass_override(RenderPassTag tag);
+void ee_clear_submit_pass_override();
+bool ee_get_submit_pass_override(RenderPassTag &out_tag);
 // packet manager reserve (src/render_trace.cpp wrappers): addr, qwc, return address
 // 0x361098's aligned clear inputs, in the EE's whole-pixel XY coordinates.
 // ViewDepth: the depth of one split-screen view, before that player's cockpit is drawn.
@@ -149,10 +175,14 @@ ShadowPass take_shadow_pass(uint32_t dma_tag, uint32_t qwc);
 // in the exact ordered stream as the retail view. Only a tagged reservation draws.
 inline constexpr uint32_t kCustomWorldNop = 0x00454F44;
 inline constexpr uint32_t kCookedWorldNop = 0x00454F45;
+inline constexpr uint32_t kViewportFinishNop = 0x00454F46;  // Explicit 3D viewport end from ViewportRenderFinish (0x20F2D8)
 void ee_custom_world(uint32_t dma_tag, std::shared_ptr<const eod::vfs::CustomMap> map);
 void vif_custom_world(uint32_t dma_tag);
 void ee_cooked_world(uint32_t dma_tag, uint32_t pass, uint32_t event_mask);
 void vif_cooked_world(uint32_t dma_tag);
+void ee_viewport_3d_snapshot();
+void ee_viewport_finish(uint32_t dma_tag);
+void vif_viewport_finish(uint32_t dma_tag);
 // WaterDraw 0x325728: begin (before ImmediateBegin 0x35DF10, whose packets are the water's), each
 // vertex ImmediateVertex 0x361708 accepted (colour word, strip flag = draws a triangle, guest
 // address of {xyz, colour, -, st}), end (after ImmediateEnd 0x361BC8; drawn = false when
@@ -327,7 +357,8 @@ struct QueueMaterial {
 
 struct Packet {
     uint64_t frame;            // EE vblank of the frame it was queued in
-    uint32_t kind;             // KIND_*: draw-queue record, track world leaf, water surface
+    uint32_t kind;             // KIND_*: legacy P1 counter bucket
+    RenderPassTag pass_tag;    // Explicit game-logic render pass tag (PASS_TRACK..PASS_HUD)
     uint32_t pass;             // world pass (0x358BD0 argument)
     uint32_t serial;           // record number within that frame (draw order)
     uint32_t mesh;             // mesh id (0: no geometry decoded)
@@ -398,7 +429,8 @@ enum : uint32_t { CMD_OBJ = 0, CMD_OFF = 1, CMD_MESH = 2, CMD_SCENE_CLEAR = 3, C
                   CMD_WORLD_STRIP_CHECK = 8, CMD_QUEUE_MATERIAL = 9, CMD_QUEUE_STRIP = 10,
                   CMD_DIRECT_FINALIZE = 11, CMD_TEXTURE_UPLOAD = 12, CMD_MATERIAL_STATE = 13, CMD_SHADOW_BLEND = 14, CMD_TEXTURE_FENCE = 15,
                   CMD_TRANSIENT_MESH = 16, CMD_CUSTOM_WORLD = 17, CMD_CUSTOM_WORLD_MESH = 18,
-                  CMD_TEXTURE_UPLOAD_REF = 19, CMD_OBJ_FINALIZE = 20, CMD_COOKED_WORLD = 21 };
+                  CMD_TEXTURE_UPLOAD_REF = 19, CMD_OBJ_FINALIZE = 20, CMD_COOKED_WORLD = 21,
+                  CMD_VIEWPORT_FINISH = 22 };
 
 // Model space -> GS screen (x, y in GS primitive coordinates, z in GS depth units, w) as
 // a[row][col] for column vectors: the camera packet 0x35B3D0 (viewport x projection, VU1 q5..8),

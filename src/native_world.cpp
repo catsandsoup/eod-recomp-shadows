@@ -703,7 +703,9 @@ void sky_draw() {
     set(5, lw(sp));
     set64(7, (uint64_t)mask);
     set(6, -1);
+    native::ee_set_submit_pass_override(native::RenderPassTag::PASS_SKY);
     call(f_0034BDA8, 0x223A14);
+    native::ee_clear_submit_pass_override();
 }
 
 // 0x223800 SkyDestroy(sky, flags)

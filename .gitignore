@@ -33,3 +33,4 @@ dist/EOD-Recomp-*.zip
 dist/SHA256SUMS-*.txt
 debug_inspect/
 assets/pbr_pack/*.htx
+assets/pbr_cc0/

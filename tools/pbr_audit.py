@@ -49,23 +49,23 @@ DEFAULT_OUT = ROOT / "tools" / "pbr_vertical_slice_manifest.json"
 # ============================================================================
 MATERIAL_BIBLE = {
     "car_paint": {
-        "metallic_range": [0.00, 0.35],
+        "metallic_range": [0.00, 0.00],
         "default_metallic": 0.00,
-        "roughness_range": [0.22, 0.38],
-        "default_roughness": 0.30,
+        "roughness_range": [0.45, 0.72],
+        "default_roughness": 0.58,
         "albedo_srgb_lum_clamp": [40, 235],
-        "clearcoat_range": [0.35, 0.65],
-        "default_clearcoat": 0.50,
+        "clearcoat_range": [0.00, 0.12],
+        "default_clearcoat": 0.04,
         "micro_ao_min": 0.45,
         "allow_normal_from_albedo": False,
         "target_resolution": 2048,
     },
     "metal_chrome": {
-        "metallic_range": [0.95, 1.00],
-        "default_metallic": 0.98,
-        "roughness_range": [0.12, 0.28],
-        "default_roughness": 0.18,
-        "albedo_srgb_lum_clamp": [180, 242],
+        "metallic_range": [1.00, 1.00],
+        "default_metallic": 1.00,
+        "roughness_range": [0.18, 0.32],
+        "default_roughness": 0.24,
+        "albedo_srgb_lum_clamp": [175, 240],
         "clearcoat_range": [0.00, 0.00],
         "default_clearcoat": 0.00,
         "micro_ao_min": 0.50,
@@ -75,8 +75,8 @@ MATERIAL_BIBLE = {
     "metal_rust": {
         "metallic_range": [0.00, 1.00],
         "default_metallic": 0.00,
-        "roughness_range": [0.62, 0.88],
-        "default_roughness": 0.76,
+        "roughness_range": [0.75, 0.92],
+        "default_roughness": 0.84,
         "albedo_srgb_lum_clamp": [45, 170],
         "clearcoat_range": [0.00, 0.00],
         "default_clearcoat": 0.00,
@@ -99,14 +99,38 @@ MATERIAL_BIBLE = {
     "dirt": {
         "metallic_range": [0.00, 0.00],
         "default_metallic": 0.00,
-        "roughness_range": [0.84, 0.96],
-        "default_roughness": 0.90,
+        "roughness_range": [0.90, 0.97],
+        "default_roughness": 0.93,
         "albedo_srgb_lum_clamp": [55, 185],
         "clearcoat_range": [0.00, 0.00],
         "default_clearcoat": 0.00,
         "micro_ao_min": 0.45,
         "allow_normal_from_albedo": True,
         "target_resolution": 2048,
+    },
+    "grass": {
+        "metallic_range": [0.00, 0.00],
+        "default_metallic": 0.00,
+        "roughness_range": [0.86, 0.96],
+        "default_roughness": 0.91,
+        "albedo_srgb_lum_clamp": [48, 175],
+        "clearcoat_range": [0.00, 0.00],
+        "default_clearcoat": 0.00,
+        "micro_ao_min": 0.45,
+        "allow_normal_from_albedo": True,
+        "target_resolution": 1024,
+    },
+    "asphalt": {
+        "metallic_range": [0.00, 0.00],
+        "default_metallic": 0.00,
+        "roughness_range": [0.80, 0.92],
+        "default_roughness": 0.86,
+        "albedo_srgb_lum_clamp": [45, 175],
+        "clearcoat_range": [0.00, 0.00],
+        "default_clearcoat": 0.00,
+        "micro_ao_min": 0.45,
+        "allow_normal_from_albedo": True,
+        "target_resolution": 1024,
     },
     "hay": {
         "metallic_range": [0.00, 0.00],
@@ -123,8 +147,8 @@ MATERIAL_BIBLE = {
     "concrete": {
         "metallic_range": [0.00, 0.00],
         "default_metallic": 0.00,
-        "roughness_range": [0.78, 0.94],
-        "default_roughness": 0.86,
+        "roughness_range": [0.82, 0.94],
+        "default_roughness": 0.88,
         "albedo_srgb_lum_clamp": [55, 225],
         "clearcoat_range": [0.00, 0.00],
         "default_clearcoat": 0.00,
@@ -135,8 +159,8 @@ MATERIAL_BIBLE = {
     "wood": {
         "metallic_range": [0.00, 0.00],
         "default_metallic": 0.00,
-        "roughness_range": [0.78, 0.94],
-        "default_roughness": 0.85,
+        "roughness_range": [0.82, 0.94],
+        "default_roughness": 0.88,
         "albedo_srgb_lum_clamp": [55, 225],
         "clearcoat_range": [0.00, 0.00],
         "default_clearcoat": 0.00,
@@ -299,9 +323,20 @@ def classify_material_bible(tex_name: str, mat_rec, scope: str, rgb_stats: dict)
     if table_surf in ("metal_rusty", "metal_painted") or any(k in low for k in ("rust", "metal", "steel", "tin", "corrug", "fence", "chain", "bleach", "pole", "guard", "rail", "dash")):
         return "metal_rust", is_sign_decal, f"metal:{table_surf or 'name'}"
 
-    # 7. Dirt / Track Soil / Mud / Gravel / Asphalt / Grass Ground
-    if table_surf in ("dirt", "mud", "gravel", "sand", "grass_ground") or any(
-        k in low for k in ("dirt", "mud", "grnd", "ground", "track", "grass", "soil", "sand", "gravel", "berm", "infield", "turf", "fig-8")
+    # 7. Grass (check BEFORE dirt!)
+    if table_surf in ("grass", "grass_ground") or any(
+        k in low for k in ("an-grs", "grass", "infield", "turf")
+    ):
+        return "grass", False, f"grass:{table_surf or 'name'}"
+
+    # 7b. Asphalt / Highway / Tar
+    if table_surf == "asphalt" or any(k in low for k in ("highway", "asph", "tar2")):
+        return "asphalt", False, f"asphalt:{table_surf or 'name'}"
+
+    # 7c. Dirt / Track Soil / Mud / Gravel / Speedway Roads
+    if table_surf in ("dirt", "mud", "gravel", "sand") or any(
+        k in low for k in ("dirt", "mud", "grnd", "ground", "track", "soil", "sand", "gravel", "berm", "fig-8",
+                           "an-road", "tx-croad", "ko-drt", "dd-road", "dd-path", "trkwear", "rd-1", "rd-4", "rd-5", "rd-side", "road-o", "ramp-in", "mound", "hills", "side")
     ):
         return "dirt", False, f"dirt:{table_surf or 'name'}"
 
@@ -687,42 +722,41 @@ def audit_hero_car(disc: Path, car_file: str, label: str, extra_ct_numbers, by_e
     dpanel_uv = finalize_uv_stats(uv_stats.get("dpanel.tex"))
     dpanel_uv["uv_mode"] = "atlas"
     for num in extra_ct_numbers:
-        match = next((e for e in ct_dir if e["name"].lower() in (f"{num}.tm0", f"{num}.tex")), None)
-        if not match:
-            continue
-        aid = f"DATA/RES/CT.RES#{match['name']}"
-        if aid in seen_ct:
-            continue
-        seen_ct.add(aid)
-        raw, _ = mb.payload(ct_path, match["name"], ct_dir, False)
-        w, h, rgba, _ = decode_preview(raw)
-        ident = texture_identity(raw)
-        mat_rec = lookup_material(by_exact, by_ik, ident)
-        alpha_info, delight_info = analyze_pixels(w, h, rgba, "car_paint")
-        bible = MATERIAL_BIBLE["car_paint"]
-        results.append({
-            "source_group": f"{label}_livery_{num}",
-            "texture_name": match["name"],
-            "asset_id": aid,
-            "identity": ident,
-            "native_size": [w, h],
-            "material_table_match": mat_rec["id"] if mat_rec else None,
-            "material_table_surface": mat_rec["surface"] if mat_rec else None,
-            "bucket1_uv": dpanel_uv,
-            "bucket1_alpha": alpha_info,
-            "bucket2_material_bible": {
-                "class": "car_paint",
-                "classification_reason": f"car_livery_ct:{num}",
-                "is_sign_or_decal": True,
-                "metallic_range": bible["metallic_range"],
-                "roughness_range": bible["roughness_range"],
-                "albedo_srgb_lum_clamp": bible["albedo_srgb_lum_clamp"],
-                "clearcoat_range": bible["clearcoat_range"],
-                "allow_normal_from_albedo": False,
-                "target_resolution": 2048,
-            },
-            "bucket3_delighting": delight_info,
-        })
+        matches = [e for e in ct_dir if e["name"].lower() in (f"{num}.tm0", f"{num}.tex")]
+        for match in matches:
+            aid = f"DATA/RES/CT.RES#{match['name']}"
+            if aid in seen_ct:
+                continue
+            seen_ct.add(aid)
+            raw, _ = mb.payload(ct_path, match["name"], ct_dir, False)
+            w, h, rgba, _ = decode_preview(raw)
+            ident = texture_identity(raw)
+            mat_rec = lookup_material(by_exact, by_ik, ident)
+            alpha_info, delight_info = analyze_pixels(w, h, rgba, "car_paint")
+            bible = MATERIAL_BIBLE["car_paint"]
+            results.append({
+                "source_group": f"{label}_livery_{num}",
+                "texture_name": match["name"],
+                "asset_id": aid,
+                "identity": ident,
+                "native_size": [w, h],
+                "material_table_match": mat_rec["id"] if mat_rec else None,
+                "material_table_surface": mat_rec["surface"] if mat_rec else None,
+                "bucket1_uv": dpanel_uv,
+                "bucket1_alpha": alpha_info,
+                "bucket2_material_bible": {
+                    "class": "car_paint",
+                    "classification_reason": f"car_livery_ct:{num}",
+                    "is_sign_or_decal": True,
+                    "metallic_range": bible["metallic_range"],
+                    "roughness_range": bible["roughness_range"],
+                    "albedo_srgb_lum_clamp": bible["albedo_srgb_lum_clamp"],
+                    "clearcoat_range": bible["clearcoat_range"],
+                    "allow_normal_from_albedo": False,
+                    "target_resolution": 2048,
+                },
+                "bucket3_delighting": delight_info,
+            })
 
     return results
 
@@ -870,8 +904,64 @@ def audit_race_props(disc: Path, by_exact, by_ik):
     return results
 
 
+def audit_shared_vehicle_parts(disc: Path, by_exact, by_ik):
+    """Audit shared vehicle interiors, chassis, engine blocks, steering & driver helmet."""
+    targets = [
+        ("DATA/RES/HOBBYSET.RES", "all_intr.tex", "metal_rust", True),
+        ("DATA/RES/HOBBYSET.RES", "C_Detail.tex", "metal_rust", True),
+        ("DATA/RES/HOBBYSET.RES", "Chassis.tex",  "metal_rust", False),
+        ("DATA/RES/HOBBYSET.RES", "Engine.tex",   "metal_rust", True),
+        ("DATA/RES/PART.RES",     "steer1.tex",   "rubber",     True),
+        ("DATA/RES/RACE.RES",     "Drvr_hlm.tex", "concrete",   True),
+        ("DATA/CAR/BUS.CAR",      "BIntr.tex",    "metal_rust", True),
+        ("DATA/TRACKS/AFTON.TRK", "obswall.tex",  "concrete",   False),
+    ]
+    results = []
+    for rel_arch, fname, forced_cls, is_decal in targets:
+        arch = disc / rel_arch
+        if not arch.is_file():
+            continue
+        ents = mb.directory(arch)
+        m = next((e for e in ents if e["name"].lower() == fname.lower()), None)
+        if not m:
+            continue
+        raw, _ = mb.payload(arch, m["name"], ents, False)
+        try:
+            w, h, rgba, _ = decode_preview(raw)
+            ident = texture_identity(raw)
+        except Exception:
+            continue
+        mat_rec = lookup_material(by_exact, by_ik, ident)
+        alpha_info, delight_info = analyze_pixels(w, h, rgba, forced_cls)
+        bible = MATERIAL_BIBLE[forced_cls]
+        results.append({
+            "source_group": "shared_vehicle_parts",
+            "texture_name": m["name"],
+            "asset_id": f"{rel_arch}#{m['name']}",
+            "identity": ident,
+            "native_size": [w, h],
+            "material_table_match": mat_rec["id"] if mat_rec else None,
+            "material_table_surface": mat_rec["surface"] if mat_rec else None,
+            "bucket1_uv": {"uv_mode": "atlas", "tri_count": 500, "uv_bounds": [0, 0, 1, 1], "meters_per_tile": 1.5},
+            "bucket1_alpha": alpha_info,
+            "bucket2_material_bible": {
+                "class": forced_cls,
+                "classification_reason": "shared_vehicle_part",
+                "is_sign_or_decal": is_decal,
+                "metallic_range": bible["metallic_range"],
+                "roughness_range": bible["roughness_range"],
+                "albedo_srgb_lum_clamp": bible["albedo_srgb_lum_clamp"],
+                "clearcoat_range": bible["clearcoat_range"],
+                "allow_normal_from_albedo": not is_decal,
+                "target_resolution": 512,
+            },
+            "bucket3_delighting": delight_info,
+        })
+    return results
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Audit Layer 2A PBR Vertical Slice (4 research buckets)")
+    ap = argparse.ArgumentParser(description="Audit Layer 2A PBR Vertical Slice + Anoka Pilot (4 research buckets)")
     ap.add_argument("--disc", type=Path, default=DEFAULT_DISC)
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
     args = ap.parse_args()
@@ -880,12 +970,18 @@ def main():
     print(f"[pbr_audit] Loaded {len(by_exact)} exact keys from {MATERIAL_TABLE_INC.name}")
 
     entries = []
-    entries.extend(audit_hero_car(args.disc, "HURRIC_1.CAR", "hero_car_hurricane", ["296", "13", "79a", "143"], by_exact, by_ik))
+    entries.extend(audit_hero_car(
+        args.disc, "HURRIC_1.CAR", "hero_car_hurricane",
+        ["296", "13", "79a", "143", "338", "234", "99", "8", "41", "232", "602", "790", "54a", "60c", "540"],
+        by_exact, by_ik,
+    ))
+    entries.extend(audit_shared_vehicle_parts(args.disc, by_exact, by_ik))
     entries.extend(audit_wheels(args.disc, by_exact, by_ik))
     entries.extend(audit_race_props(args.disc, by_exact, by_ik))
     entries.extend(audit_track(args.disc, "DATA/TRACKS/AFTON.TRK", "woodly", by_exact, by_ik))
     entries.extend(audit_track(args.disc, "DATA/TRACKS/HASTINGS.TRK", "hastings", by_exact, by_ik))
     entries.extend(audit_track(args.disc, "DATA/TRACKS/WELCH.TRK", "welch", by_exact, by_ik))
+    entries.extend(audit_track(args.disc, "DATA/TRACKS/ANOKA.TRK", "anoka", by_exact, by_ik))
 
     # Build summary stats
     class_counts = collections.Counter()

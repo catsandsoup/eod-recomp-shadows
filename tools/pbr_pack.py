@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
-"""Phase 2 PBR Vertical-Slice Validator, Nano Banana Hybrid Generator & Toksvig HTX Packer.
+"""Phase 2 PBR Vertical-Slice & Anoka Pilot Packer using Real CC0 Photogrammetry Scans + Toksvig HTX.
 
-Enforces the 5K-Crisp Resolution Ladder & Material Bible:
-  - 2048x2048 (2K) main track dirt/ground tiles + 2048x1024 (2K) Hero Car ORM (ZERO Nano Banana on car decals!)
-  - 1024x1024 (1K) world-space micro-detail Normal/Roughness overlay (world_micro_detail.htx)
-  - 1024x1024 (1K) secondary props (hay bales, tire stacks, wheels, concrete walls, wood barns/fences)
-  - 512x512 minor / distant assets
+Sources:
+  - Real 2K CC0 photogrammetry scans in assets/pbr_cc0/<slot>/ (fetched via tools/fetch_pbr.py):
+      dirt           -> ambientCG Gravel043 (normal_gl, roughness, ao, color)
+      grass          -> Poly Haven grass_ground (normal_gl, roughness, ao, color)
+      concrete       -> Poly Haven concrete_wall_007 (normal_gl, roughness, ao, color)
+      wood           -> Poly Haven weathered_brown_planks (normal_gl, roughness, ao, color)
+      asphalt        -> ambientCG Asphalt031 (normal_gl, roughness, ao, color)
+      rubber         -> ambientCG Rubber001 (normal_gl, roughness, color)
+      painted_metal  -> ambientCG PaintedMetal004 / PaintedMetal006 (roughness, ao breakup for vehicles!)
+      rust           -> ambientCG Rust009 (roughness, ao oxidation breakup for vehicles & rusty metal!)
+  - Hay bales: assets/pbr_sources/nb_hay_bale.jpg (already verified seamless)
 
-Uses C++20 accelerated tools/pbr_pack_fast.cpp for toroidal seamless enforcement,
-OpenGL +Y normal derivation, Filament Material-Bible clamping, strict automated
-validation, and full Toksvig roughness mip lengthening into EODHTX1 (.htx) files.
+Enforces Rough Demolition Derby Metal Clamps & 100% UV-Locked Vehicle Albedos:
+  - car_paint: roughness 0.45-0.72 (oxidized/dusty up to 0.80-0.88), clearcoat 0.00-0.12 (0.0 on bus/rust/soot),
+    flat normal (zero embossed decals/numbers), alb_file="-" (zero UV drift!)
+  - Exposed bare steel: metallic=1.0, roughness 0.35-0.50; Heavy rust/soot: metallic=0.0, roughness 0.75-0.92
+  - Chrome bumpers: metallic=1.0, gritty roughness 0.18-0.32 (not mirror-clean)
 """
 import argparse
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -28,17 +35,25 @@ import modding_backend as mb
 from texture_preview import decode_preview
 
 DEFAULT_MANIFEST = ROOT / "tools" / "pbr_vertical_slice_manifest.json"
+DEFAULT_CC0 = ROOT / "assets" / "pbr_cc0"
 DEFAULT_SOURCES = ROOT / "assets" / "pbr_sources"
 DEFAULT_OUT_DIR = ROOT / "assets" / "pbr_pack"
 FAST_CPP = ROOT / "tools" / "pbr_pack_fast.cpp"
 FAST_BIN = ROOT / "build" / "pbr_pack_fast"
 
-NB_CLASS_MAP = {
-    "dirt": "nb_track_dirt.jpg",
+CC0_SLOT_FOR_CLASS = {
+    "dirt": "dirt",
+    "grass": "grass",
+    "concrete": "concrete",
+    "wood": "wood",
+    "asphalt": "asphalt",
+    "rubber": "rubber",
+    "metal_rust": "rust",
+    "car_paint": "painted_metal",
+}
+
+NB_FALLBACK_MAP = {
     "hay": "nb_hay_bale.jpg",
-    "concrete": "nb_concrete_barrier.jpg",
-    "wood": "nb_wood_barn.jpg",
-    "rubber": "nb_rubber_tire.jpg",
 }
 
 
@@ -47,7 +62,7 @@ def ensure_fast_binary():
     need_build = (not FAST_BIN.exists()) or (FAST_CPP.stat().st_mtime > FAST_BIN.stat().st_mtime)
     if need_build:
         cmd = ["clang++", "-O3", "-std=c++20", str(FAST_CPP), "-o", str(FAST_BIN)]
-        print("[pbr_pack] Compiling C++20 Toksvig packer:", " ".join(cmd))
+        print("[pbr_pack] Compiling C++20 CC0/Toksvig packer:", " ".join(cmd))
         subprocess.run(cmd, check=True)
     return FAST_BIN
 
@@ -76,14 +91,17 @@ def select_vertical_slice_entries(manifest: dict):
         tlow = e["texture_name"].lower()
 
         keep = False
-        if grp.startswith("hero_car") or grp in ("shared_wheels", "shared_race_props"):
+        if grp.startswith("hero_car") or grp in ("shared_wheels", "shared_race_props", "shared_vehicle_parts"):
+            keep = True
+        elif grp == "anoka":
+            # Anoka pilot: cover ALL 3D Anoka track surfaces, grass, sponsor walls, concrete walls, bridge & structures!
             keep = True
         elif grp in ("woodly", "hastings"):
-            if (cls == "dirt" and tris >= 500) or (cls in ("hay", "rubber") and tris >= 200) or tris >= 650:
+            if (cls in ("dirt", "grass") and tris >= 500) or (cls in ("hay", "rubber") and tris >= 200) or tris >= 650:
                 keep = True
             elif any(k in tlow for k in (
                 "wall3", "dirt01", "rd-1", "rd-4", "fig-8", "mud3", "hills",
-                "b-tire", "f-tire", "dd-wood", "p-wood", "grail", "m-fence", "road2", "ramp3", "ramp-in"
+                "b-tire", "f-tire", "dd-wood", "p-wood", "grail", "m-fence", "road2", "ramp3", "ramp-in",
             )):
                 keep = True
         elif grp == "welch":
@@ -103,21 +121,28 @@ def resolution_for_entry(e: dict):
     grp = e["source_group"]
     tlow = e["texture_name"].lower()
 
-    if cls == "car_paint" and grp.startswith("hero_car"):
-        return 2048, 1024  # 2K Hero Car ORM (2:1 aspect matching 256x128 / 512x256!)
-    if cls == "dirt" and (tris >= 800 or any(k in tlow for k in ("dirt01", "rd-1", "rd-4", "fig-8", "mud3", "hills", "m-grnd", "side-3"))):
-        return 2048, 2048  # 2K Main Track Dirt / Ground Tiles!
-    if cls in ("hay", "rubber", "concrete", "wood", "dirt") and (
-        tris >= 80 or grp in ("shared_wheels", "shared_race_props")
+    if cls == "car_paint":
+        # 2K ORM for Hero Car #296 & School Bus #540; crisp 1024x512 ORM for AI cars (keeps VRAM & load times super lean!)
+        if any(k in tlow for k in ("296.", "540.")):
+            return 2048, 1024
+        return 1024, 512
+    if cls == "dirt" and (
+        tris >= 800
+        or any(k in tlow for k in ("an-road", "tx-croad", "dirt01", "rd-1", "rd-4", "fig-8", "mud3", "hills", "m-grnd", "side-3"))
     ):
-        return 1024, 1024  # 1K Secondary Props (hay bales, tires, concrete barriers, wood barns)
-    return 512, 512  # 512 Minor / Distant Props
+        return 2048, 2048  # 2K Primary Track Dirt!
+    if cls in ("grass", "asphalt", "concrete", "wood", "hay", "rubber", "dirt") and (
+        tris >= 150 or grp in ("shared_wheels", "shared_race_props")
+    ):
+        return 1024, 1024  # 1K Secondary Track Surfaces & Props
+    return 512, 512  # 512 Minor / Shared Chassis / Distant Props
 
 
 def main():
     t0 = time.time()
-    ap = argparse.ArgumentParser(description="Validate & pack Layer 2A Vertical Slice PBR assets (5K-Crisp Ladder)")
+    ap = argparse.ArgumentParser(description="Validate & pack CC0 PBR Vertical Slice + Anoka Pilot")
     ap.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
+    ap.add_argument("--cc0", type=Path, default=DEFAULT_CC0)
     ap.add_argument("--sources", type=Path, default=DEFAULT_SOURCES)
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT_DIR)
     args = ap.parse_args()
@@ -131,44 +156,81 @@ def main():
     for old in args.out.glob("*.htx"):
         old.unlink()
 
-    # Pre-load Nano Banana source images once
+    # Pre-load CC0 photogrammetry scans
+    cc0_maps = {}
+    for slot in ("dirt", "grass", "concrete", "wood", "asphalt", "rubber", "painted_metal", "painted_metal2", "rust"):
+        sdir = args.cc0 / slot
+        if not sdir.is_dir():
+            continue
+        entry = {}
+        for k, mode in (("color", "RGBA"), ("normal_gl", "RGBA"), ("roughness", "L"), ("ao", "L")):
+            p = sdir / f"{k}.png"
+            if p.is_file():
+                entry[k] = Image.open(p).convert(mode)
+        if entry:
+            cc0_maps[slot] = entry
+            print(f"[pbr_pack] Loaded CC0 scan [{slot:14s}]: {list(entry.keys())}")
+
     nb_images = {}
-    for cls, fname in NB_CLASS_MAP.items():
+    for cls, fname in NB_FALLBACK_MAP.items():
         p = args.sources / fname
         if p.is_file():
             nb_images[cls] = Image.open(p).convert("RGBA")
-            print(f"[pbr_pack] Loaded Nano Banana source [{cls}]: {p.name} ({nb_images[cls].size[0]}x{nb_images[cls].size[1]})")
+            print(f"[pbr_pack] Loaded fallback source [{cls}]: {p.name}")
 
-    with tempfile.TemporaryDirectory(prefix="eod_pbr_pack_") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="eod_pbr_cc0_") as tmpdir:
         tmp = Path(tmpdir)
-        nb_raw_cache = {}
+        raw_cache = {}
+
+        def get_cc0_raw(slot, map_key, w, h, tile_repeat=1):
+            if slot not in cc0_maps or map_key not in cc0_maps[slot]:
+                return "-"
+            key = (slot, map_key, w, h, tile_repeat)
+            if key not in raw_cache:
+                im = cc0_maps[slot][map_key]
+                if tile_repeat > 1:
+                    tw = max(1, w // tile_repeat)
+                    th = max(1, h // tile_repeat)
+                    sub = im.resize((tw, th), Image.Resampling.LANCZOS)
+                    tiled = Image.new(im.mode, (w, h))
+                    for ty in range(tile_repeat + 1):
+                        for tx in range(tile_repeat + 1):
+                            tiled.paste(sub, (tx * tw, ty * th))
+                    im_out = tiled
+                else:
+                    im_out = im.resize((w, h), Image.Resampling.LANCZOS) if im.size != (w, h) else im
+                p = tmp / f"cc0_{slot}_{map_key}_{w}x{h}_r{tile_repeat}.raw"
+                p.write_bytes(im_out.tobytes())
+                raw_cache[key] = str(p)
+            return raw_cache[key]
 
         def get_nb_raw(cls, w, h):
             if cls not in nb_images:
                 return "-"
-            key = (cls, w, h)
-            if key not in nb_raw_cache:
-                p = tmp / f"nb_{cls}_{w}x{h}.rgba"
+            key = ("nb", cls, w, h)
+            if key not in raw_cache:
                 im = nb_images[cls]
-                if im.size != (w, h):
-                    im = im.resize((w, h), Image.Resampling.LANCZOS)
-                p.write_bytes(im.tobytes())
-                nb_raw_cache[key] = str(p)
-            return nb_raw_cache[key]
+                im_out = im.resize((w, h), Image.Resampling.LANCZOS) if im.size != (w, h) else im
+                p = tmp / f"nb_{cls}_{w}x{h}.raw"
+                p.write_bytes(im_out.tobytes())
+                raw_cache[key] = str(p)
+            return raw_cache[key]
 
-        # 1. Generate 1024x1024 World-Space Micro-Detail Normal/Roughness Overlay!
-        micro_nb = get_nb_raw("dirt", 1024, 1024)
-        if micro_nb != "-":
-            micro_out = args.out / "world_micro_detail.htx"
-            subprocess.run([str(bin_path), "micro", micro_nb, "1024", "1024", str(micro_out)], check=True)
-            print(f"[pbr_pack] Built 1K world micro-detail overlay -> {micro_out.name} ({micro_out.stat().st_size / (1024*1024):.1f} MB)")
+        # 1. Build 1024x1024 World-Space Micro-Detail Overlay directly from CC0 Gravel043 scan!
+        micro_out = args.out / "world_micro_detail.htx"
+        dnrm = get_cc0_raw("dirt", "normal_gl", 1024, 1024)
+        drgh = get_cc0_raw("dirt", "roughness", 1024, 1024)
+        dao  = get_cc0_raw("dirt", "ao", 1024, 1024)
+        if dnrm != "-":
+            subprocess.run([str(bin_path), "micro_cc0", dnrm, drgh, dao, "1024", "1024", str(micro_out)], check=True)
+            print(f"[pbr_pack] Built 1K CC0 world micro-detail overlay -> {micro_out.name} ({micro_out.stat().st_size / (1024*1024):.1f} MB)")
 
-        # 2. Pack all selected Vertical-Slice textures
+        # 2. Pack all Vertical-Slice + Anoka Pilot targets
         targets = select_vertical_slice_entries(manifest)
-        print(f"[pbr_pack] Validating & packing {len(targets)} Vertical-Slice assets...")
+        print(f"[pbr_pack] Validating & packing {len(targets)} CC0 Vertical-Slice + Anoka Pilot assets...")
 
         rows = ["# indexKey\tpaletteKey\tw\th\ttex_name\tbible_class\trough\tmetal\tcoat\tnormal_str\tnrm_file\torm_file\talb_file"]
-        total_bytes = (args.out / "world_micro_detail.htx").stat().st_size if (args.out / "world_micro_detail.htx").exists() else 0
+        total_bytes = micro_out.stat().st_size if micro_out.exists() else 0
         counts_by_res = {}
 
         for idx, e in enumerate(targets):
@@ -182,9 +244,12 @@ def main():
             is_decal = bool(b2["is_sign_or_decal"])
             mpt = b1["meters_per_tile"] or 2.0
             tlow = e["texture_name"].split("->")[-1].lower()
-            # Strictly real vehicle wheel rims only (NEVER track tire stacks like w_tire2 / ti-1!)
             is_wheel_hub = (cls == "rubber") and any(
                 k in tlow for k in ("tire.t", "mustire", "comtire", "bustire", "wheel", "rim")
+            )
+            # Strictly 0.0 clearcoat + extra matte wear on school bus & heavy beaters!
+            is_bus_or_beater = (cls == "car_paint") and any(
+                k in tlow for k in ("540.", "bus", "bintr", "54a.", "60c.", "790.", "vh-")
             )
 
             out_w, out_h = resolution_for_entry(e)
@@ -192,39 +257,60 @@ def main():
 
             w, h, rgba = load_disc_texture(disc, e["asset_id"])
             ret_im = Image.frombytes("RGBA", (w, h), rgba)
-            if (w, h) != (out_w, out_h):
-                ret_up = ret_im.resize((out_w, out_h), Image.Resampling.BICUBIC)
-            else:
-                ret_up = ret_im
+            ret_up = ret_im.resize((out_w, out_h), Image.Resampling.BICUBIC) if (w, h) != (out_w, out_h) else ret_im
             ret_raw = tmp / "ret.rgba"
             ret_raw.write_bytes(ret_up.tobytes())
 
-            # Strictly NEVER run Nano Banana on car_paint or sign decals!
-            use_nb = (cls in nb_images) and (cls != "car_paint") and (not is_decal)
-            nb_arg = get_nb_raw(cls, out_w, out_h) if use_nb else "-"
+            # Select CC0 scan maps by class!
+            cc0_slot = CC0_SLOT_FOR_CLASS.get(cls)
+            if cls == "car_paint":
+                # Alternate PaintedMetal004 / PaintedMetal006 across cars + Rust009 macro oxidation breakup!
+                pm_slot = "painted_metal2" if (is_bus_or_beater or (idx % 2 == 1)) else "painted_metal"
+                col_arg = "-"  # Strictly 100% UV-locked original retail car/bus albedo!
+                nrm_arg = "-"  # Strictly flat normal on car/bus paint (zero embossed decals)!
+                rgh_arg = get_cc0_raw(pm_slot, "roughness", out_w, out_h, tile_repeat=2)
+                ao_arg  = get_cc0_raw(pm_slot, "ao", out_w, out_h, tile_repeat=2)
+                rst_arg = get_cc0_raw("rust", "roughness", out_w, out_h, tile_repeat=2)
+            elif cc0_slot and cc0_slot in cc0_maps and not is_decal:
+                col_arg = get_cc0_raw(cc0_slot, "color", out_w, out_h)
+                nrm_arg = get_cc0_raw(cc0_slot, "normal_gl", out_w, out_h)
+                rgh_arg = get_cc0_raw(cc0_slot, "roughness", out_w, out_h)
+                ao_arg  = get_cc0_raw(cc0_slot, "ao", out_w, out_h)
+                rst_arg = "-"
+            elif cls in nb_images and not is_decal:
+                col_arg = get_nb_raw(cls, out_w, out_h)
+                nrm_arg = rgh_arg = ao_arg = rst_arg = "-"
+            else:
+                col_arg = nrm_arg = rgh_arg = ao_arg = rst_arg = "-"
 
             # Scale-aware slope & normal strength
             if cls == "car_paint" or cls == "metal_chrome" or is_decal:
                 slope_scale, nrm_str = 0.0, 0.0
             elif cls == "dirt":
-                slope_scale = 2.6 if mpt <= 4.5 else 1.85
-                nrm_str = 0.78 if mpt <= 4.5 else 0.68
+                slope_scale = 2.0 if mpt <= 4.5 else 1.7
+                nrm_str = 0.66 if mpt <= 4.5 else 0.60
+            elif cls == "grass":
+                slope_scale, nrm_str = 2.2, 0.72
+            elif cls == "asphalt":
+                slope_scale, nrm_str = 2.0, 0.72
             elif cls == "hay":
                 slope_scale, nrm_str = 2.8, 0.82
             elif cls == "rubber":
                 slope_scale, nrm_str = 2.5, 0.72
             elif cls == "wood":
-                slope_scale, nrm_str = 2.4, 0.72
+                slope_scale, nrm_str = 2.4, 0.76
+            elif cls == "concrete":
+                slope_scale, nrm_str = 2.2, 0.74
             else:
-                slope_scale, nrm_str = 2.1, 0.65
+                slope_scale, nrm_str = 2.0, 0.65
 
-            # High-res delighted/color-matched albedo for Nano Banana tiling surfaces & flagged hay/tires;
-            # Keep pixel-locked car_paint retail albedo untouched (zero UV shift on numbers/decals)!
+            # High-res delighted/color-matched albedo for tiling CC0 track surfaces & props;
+            # NEVER replace albedo on vehicles (car_paint / shared_vehicle_parts) or signs/decals!
             need_alb = False
-            if cls != "car_paint" and not is_decal:
-                if use_nb and tile and cls in ("dirt", "hay", "concrete", "wood", "rubber"):
+            if cls != "car_paint" and e["source_group"] != "shared_vehicle_parts" and not is_decal:
+                if col_arg != "-" and tile and cls in ("dirt", "grass", "asphalt", "hay", "concrete", "wood", "rubber"):
                     need_alb = True
-                elif b3["needs_delighting"] and cls in ("hay", "rubber", "dirt", "concrete", "wood"):
+                elif b3["needs_delighting"] and cls in ("hay", "rubber", "dirt", "grass", "concrete", "wood"):
                     need_alb = True
 
             stem = f"pbr_{idx:03d}_{ident['indexKey'][:8]}"
@@ -247,10 +333,12 @@ def main():
                 f"{c_lo:.4f}", f"{c_hi:.4f}",
                 f"{alb_lo:.1f}", f"{alb_hi:.1f}",
                 f"{slope_scale:.3f}",
-                str(ret_raw), nb_arg,
+                str(ret_raw), col_arg,
                 str(args.out / nrm_file),
                 str(args.out / orm_file),
                 str(args.out / alb_file) if need_alb else "-",
+                nrm_arg, rgh_arg, ao_arg, rst_arg,
+                "1" if is_bus_or_beater else "0",
             ]
             subprocess.run(cmd, check=True)
 
@@ -267,7 +355,7 @@ def main():
                 cls,
                 f"{bible['default_roughness']:.2f}",
                 f"{bible['default_metallic']:.2f}",
-                f"{bible['default_clearcoat']:.2f}",
+                f"{(0.0 if is_bus_or_beater else bible['default_clearcoat']):.2f}",
                 f"{nrm_str:.2f}",
                 nrm_file,
                 orm_file,
@@ -277,7 +365,7 @@ def main():
     manifest_tsv = args.out / "manifest.tsv"
     manifest_tsv.write_text("\n".join(rows) + "\n", encoding="utf-8")
     dt = time.time() - t0
-    print(f"[pbr_pack] SUCCESS in {dt:.1f}s: {len(targets)} validated assets ({total_bytes / (1024*1024):.1f} MB) | ladder={counts_by_res}")
+    print(f"[pbr_pack] SUCCESS in {dt:.1f}s: {len(targets)} validated CC0 assets ({total_bytes / (1024*1024):.1f} MB) | ladder={counts_by_res}")
 
 
 if __name__ == "__main__":

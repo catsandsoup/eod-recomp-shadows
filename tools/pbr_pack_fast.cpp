@@ -327,16 +327,92 @@ bool validate_strict(const std::string &cls, bool tile, uint32_t w, uint32_t h,
     return true;
 }
 
+inline float smoothstep_f(float e0, float e1, float x) {
+    const float t = clampf((x - e0) / std::max(e1 - e0, 1e-6f), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+bool read_raw_opt(const char *path, std::vector<uint8_t> &out, size_t expected) {
+    if (!path || std::strcmp(path, "-") == 0) return false;
+    return read_raw(path, out, expected);
+}
+
+void enforce_seamless_gray(std::vector<uint8_t> &img, uint32_t w, uint32_t h) {
+    std::vector<uint8_t> src = img;
+    const uint32_t hx = w / 2, hy = h / 2;
+    constexpr float kPi = 3.14159265359f;
+    for (uint32_t y = 0; y < h; ++y) {
+        const float wy = 0.5f - 0.5f * std::cos(2.0f * kPi * float(y) / float(h));
+        const uint32_t sy = (y + hy) % h;
+        for (uint32_t x = 0; x < w; ++x) {
+            const float wx = 0.5f - 0.5f * std::cos(2.0f * kPi * float(x) / float(w));
+            const float wc = wx * wy;
+            const uint32_t sx = (x + hx) % w;
+            img[size_t(y) * w + x] = u8(src[size_t(y) * w + x] * wc + src[size_t(sy) * w + sx] * (1.0f - wc));
+        }
+    }
+}
+
+void enforce_seamless_normal(std::vector<uint8_t> &img, uint32_t w, uint32_t h) {
+    std::vector<uint8_t> src = img;
+    const uint32_t hx = w / 2, hy = h / 2;
+    constexpr float kPi = 3.14159265359f;
+    for (uint32_t y = 0; y < h; ++y) {
+        const float wy = 0.5f - 0.5f * std::cos(2.0f * kPi * float(y) / float(h));
+        const uint32_t sy = (y + hy) % h;
+        for (uint32_t x = 0; x < w; ++x) {
+            const float wx = 0.5f - 0.5f * std::cos(2.0f * kPi * float(x) / float(w));
+            const float wc = wx * wy;
+            const uint32_t sx = (x + hx) % w;
+            const size_t d = (size_t(y) * w + x) * 4;
+            const size_t s = (size_t(sy) * w + sx) * 4;
+            float nx = ((src[d] / 255.0f) * 2.0f - 1.0f) * wc + ((src[s] / 255.0f) * 2.0f - 1.0f) * (1.0f - wc);
+            float ny = ((src[d+1] / 255.0f) * 2.0f - 1.0f) * wc + ((src[s+1] / 255.0f) * 2.0f - 1.0f) * (1.0f - wc);
+            float nz = ((src[d+2] / 255.0f) * 2.0f - 1.0f) * wc + ((src[s+2] / 255.0f) * 2.0f - 1.0f) * (1.0f - wc);
+            nz = std::max(nz, 0.15f);
+            const float inv = 1.0f / std::sqrt(nx * nx + ny * ny + nz * nz);
+            img[d]     = u8((nx * inv * 0.5f + 0.5f) * 255.0f);
+            img[d + 1] = u8((ny * inv * 0.5f + 0.5f) * 255.0f);
+            img[d + 2] = u8((nz * inv * 0.5f + 0.5f) * 255.0f);
+            img[d + 3] = 255;
+        }
+    }
+}
+
 }  // namespace
 
 // Modes:
-//   micro <nb_raw> <w> <h> <out_htx>
+//   micro     <nb_raw> <w> <h> <out_htx>
+//   micro_cc0 <cc0_nrm_rgba> <cc0_rough_l8> <cc0_ao_l8> <w> <h> <out_htx>
 //   pack  <cls> <tile 0|1> <is_decal 0|1> <is_wheel_hub 0|1> <need_alb 0|1> <w> <h>
 //         <r_lo> <r_hi> <c_lo> <c_hi> <alb_lo> <alb_hi> <slope_scale>
-//         <retail_up_raw> <nb_raw_or_dash> <out_nrm_htx> <out_orm_htx> <out_alb_htx_or_dash>
+//         <retail_up_raw> <cc0_col_or_dash> <out_nrm_htx> <out_orm_htx> <out_alb_htx_or_dash>
+//         [cc0_nrm_or_dash] [cc0_rough_or_dash] [cc0_ao_or_dash] [cc0_rust_or_dash] [is_bus 0|1]
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
     const std::string mode = argv[1];
+
+    if (mode == "micro_cc0") {
+        if (argc < 8) return 2;
+        const uint32_t w = uint32_t(std::atoi(argv[5]));
+        const uint32_t h = uint32_t(std::atoi(argv[6]));
+        const size_t N = size_t(w) * h;
+        std::vector<uint8_t> cnrm, crgh, cao;
+        if (!read_raw(argv[2], cnrm, N * 4)) return 3;
+        const bool has_r = read_raw_opt(argv[3], crgh, N);
+        const bool has_a = read_raw_opt(argv[4], cao, N);
+        enforce_seamless_normal(cnrm, w, h);
+        std::vector<uint8_t> packed(N * 4);
+        for (size_t i = 0; i < N; ++i) {
+            packed[i * 4 + 0] = cnrm[i * 4 + 0];
+            packed[i * 4 + 1] = cnrm[i * 4 + 1];
+            packed[i * 4 + 2] = has_r ? crgh[i] : 128;
+            packed[i * 4 + 3] = has_a ? u8(clampf(0.80f + 0.20f * (cao[i] / 255.0f), 0.78f, 1.0f) * 255.0f) : 255;
+        }
+        std::vector<std::vector<uint8_t>> mips;
+        build_rgba_mips(w, h, packed, mips);
+        return write_htx(argv[7], w, h, mips) ? 0 : 4;
+    }
 
     if (mode == "micro") {
         if (argc < 6) return 2;
@@ -384,73 +460,123 @@ int main(int argc, char **argv) {
     const char *out_nrm = argv[18];
     const char *out_orm = argv[19];
     const char *out_alb = argv[20];
+    const char *cc0_nrm_path   = (argc > 21) ? argv[21] : "-";
+    const char *cc0_rough_path = (argc > 22) ? argv[22] : "-";
+    const char *cc0_ao_path    = (argc > 23) ? argv[23] : "-";
+    const char *cc0_rust_path  = (argc > 24) ? argv[24] : "-";
+    const bool is_bus_or_beater = (argc > 25) ? (std::atoi(argv[25]) != 0) : false;
 
-    std::vector<uint8_t> retail, nb;
-    if (!read_raw(retail_path, retail, size_t(w) * h * 4)) return 3;
-    const bool have_nb = (std::strcmp(nb_path, "-") != 0);
-    if (have_nb) {
-        if (!read_raw(nb_path, nb, size_t(w) * h * 4)) return 4;
-        if (tile) enforce_seamless_rgba(nb, w, h);
-    }
+    const size_t N = size_t(w) * h;
+    std::vector<uint8_t> retail, nb, cc0_nrm, cc0_rough, cc0_ao, cc0_rust;
+    if (!read_raw(retail_path, retail, N * 4)) return 3;
+    const bool have_nb = read_raw_opt(nb_path, nb, N * 4);
+    const bool have_cc0_nrm = read_raw_opt(cc0_nrm_path, cc0_nrm, N * 4);
+    const bool have_cc0_rough = read_raw_opt(cc0_rough_path, cc0_rough, N);
+    const bool have_cc0_ao = read_raw_opt(cc0_ao_path, cc0_ao, N);
+    const bool have_cc0_rust = read_raw_opt(cc0_rust_path, cc0_rust, N);
+
+    if (have_nb && tile) enforce_seamless_rgba(nb, w, h);
+    if (have_cc0_nrm && tile) enforce_seamless_normal(cc0_nrm, w, h);
+    if (have_cc0_rough && tile) enforce_seamless_gray(cc0_rough, w, h);
+    if (have_cc0_ao && tile) enforce_seamless_gray(cc0_ao, w, h);
     if (tile && cls != "car_paint" && !is_decal) {
         enforce_seamless_rgba(retail, w, h);
     }
 
-    const size_t N = size_t(w) * h;
     std::vector<uint8_t> nrm(N * 4, 255);
     std::vector<uint8_t> orm(N * 4, 255);
     std::vector<uint8_t> alb;
 
     if (cls == "car_paint") {
-        // ZERO EMBOSSED DECALS: 100% flat normal (128, 128, 255)!
+        // ZERO EMBOSSED DECALS: 100% flat normal (128, 128, 255) so painted numbers & stripes stay flat!
         for (size_t i = 0; i < N; ++i) {
             nrm[i*4 + 0] = 128; nrm[i*4 + 1] = 128; nrm[i*4 + 2] = 255; nrm[i*4 + 3] = 255;
+        }
+        // Build deterministic macro oxidation/dust breakup + fine scuff map from real CC0 PaintedMetal + Rust009!
+        std::vector<float> rust_macro;
+        if (have_cc0_rust) {
+            std::vector<float> rf(N);
+            for (size_t i = 0; i < N; ++i) rf[i] = cc0_rust[i] / 255.0f;
+            box_blur_f(rf, rust_macro, w, h, std::max(3, int(w) / 128), true);
         }
         for (uint32_t y = 0; y < h; ++y) {
             for (uint32_t x = 0; x < w; ++x) {
                 const float un = float(x) / float(std::max(1u, w - 1u));
-                const size_t o = (size_t(y) * w + x) * 4;
+                const float vn = float(y) / float(std::max(1u, h - 1u));
+                const size_t i = size_t(y) * w + x;
+                const size_t o = i * 4;
                 const uint8_t r = retail[o], g = retail[o+1], b = retail[o+2];
                 const float lum = srgb_lum(r, g, b);
                 float hu = 0, sa = 0, va = 0;
                 rgb_to_hsv(r, g, b, hu, sa, va);
-                float ao = 1.0f, rough = 0.29f, metal = 0.0f, coat = 0.54f;
+
+                // Deterministic UV-safe macro oxidation/dust + fine scuff variation from CC0 scans (breaks up curved specular bands!)
+                const float pm_r = have_cc0_rough ? (cc0_rough[i] / 255.0f)
+                                                  : (0.5f + 0.25f * std::sin(un * 37.0f + vn * 29.0f) * std::cos(un * 53.0f - vn * 41.0f));
+                const float rm_v = have_cc0_rust ? rust_macro[i]
+                                                 : (0.5f + 0.30f * std::sin(un * 13.0f + vn * 11.0f));
+                const float rf_v = have_cc0_rust ? (cc0_rust[i] / 255.0f) : pm_r;
+                const float cc0_ao_v = have_cc0_ao ? (cc0_ao[i] / 255.0f) : 0.92f;
+                // Combined wear factor [0..1]: high = oxidized/scuffed/dusty, low = slightly cleaner painted metal
+                const float wear = clampf(0.42f * pm_r + 0.36f * rm_v + 0.22f * rf_v, 0.0f, 1.0f);
+
+                float ao = clampf(0.84f + 0.16f * cc0_ao_v, 0.72f, 1.0f);
+                float rough = 0.58f, metal = 0.0f, coat = 0.0f;
+
                 if (lum < 34.0f) {
-                    // Dark grille, panel gap, wheel well, window cutout
-                    ao = 0.52f; rough = 0.85f; metal = 0.0f; coat = 0.0f;
-                } else if (un >= 0.80f) {
+                    // Dark grille, panel gap, wheel well, window cutout -> matte soot/darkness
+                    ao = 0.50f; rough = 0.88f; metal = 0.0f; coat = 0.0f;
+                } else if (!is_bus_or_beater && un >= 0.80f) {
                     // Retail EoD car atlas bumper UV strip (u in [0.80, 1.00]):
-                    // Neutral silver/bright metal -> pitted chrome; brown/orange rust patches -> matte rust!
-                    if (sa < 0.17f && lum >= 92.0f) {
-                        ao = 0.96f;
-                        rough = clampf(0.15f + (1.0f - va) * 0.14f, 0.14f, 0.28f);
-                        metal = 0.98f;
+                    // Neutral bright silver -> gritty chrome (0.18-0.32 rough, metal=1.0, coat=0.0)
+                    // Brown/orange rust patches -> heavy matte rust (0.75-0.92 rough, metal=0.0, coat=0.0)
+                    if (sa < 0.18f && lum >= 92.0f) {
+                        ao = 0.94f;
+                        rough = clampf(0.18f + (1.0f - va) * 0.06f + wear * 0.10f, 0.18f, 0.32f);
+                        metal = 1.00f;
                         coat = 0.0f;
                     } else {
-                        ao = 0.82f;
-                        rough = clampf(0.68f + (1.0f - va) * 0.18f, 0.65f, 0.86f);
+                        ao = 0.78f;
+                        rough = clampf(0.75f + (1.0f - va) * 0.08f + wear * 0.10f, 0.75f, 0.92f);
                         metal = 0.0f;
                         coat = 0.0f;
                     }
-                } else if ((hu >= 10.0f && hu <= 42.0f && sa >= 0.22f && sa <= 0.68f && lum < 112.0f) ||
-                           (sa < 0.20f && lum >= 34.0f && lum < 62.0f)) {
-                    // Rusty/muddy/scraped body patches -> matte dielectric, clearcoat gated OFF!
-                    ao = 0.84f;
-                    rough = clampf(0.68f + (112.0f - std::min(lum, 112.0f)) * 0.0022f, 0.68f, 0.85f);
-                    metal = 0.0f; coat = 0.0f;
+                } else if ((hu >= 8.0f && hu <= 44.0f && sa >= 0.20f && sa <= 0.72f && lum < 118.0f) ||
+                           (sa < 0.22f && lum >= 34.0f && lum < 64.0f)) {
+                    // Heavy rust, soot, mud, burned/scraped patches -> strictly dielectric (0.0), rough 0.75-0.92, coat=0.0!
+                    ao = clampf(0.74f + 0.14f * (1.0f - wear), 0.68f, 0.90f);
+                    rough = clampf(0.75f + (118.0f - std::min(lum, 118.0f)) * 0.0014f + wear * 0.10f, 0.75f, 0.92f);
+                    metal = 0.0f;
+                    coat = 0.0f;
+                } else if (!is_bus_or_beater && sa < 0.10f && lum >= 132.0f && lum <= 198.0f && wear > 0.76f) {
+                    // Exposed bare / scratched steel patches -> strictly metallic=1.0, rough 0.35-0.50, coat=0.0!
+                    ao = 0.88f;
+                    rough = clampf(0.35f + (wear - 0.76f) * 0.62f, 0.35f, 0.50f);
+                    metal = 1.00f;
+                    coat = 0.0f;
                 } else {
-                    // Intact painted derby enamel & decals: strictly dielectric (metal=0), smooth satin-gloss, zero decal embossing!
-                    rough = clampf(0.29f, r_lo, r_hi);
-                    coat = clampf(0.54f, c_lo, c_hi);
+                    // Rough weathered demolition derby paint:
+                    // Core band 0.45-0.72 + dusty/oxidized/soot patches reaching 0.80-0.88!
+                    const float core_r = clampf(r_lo + (r_hi - r_lo) * wear, r_lo, r_hi);
+                    const float dust_push = smoothstep_f(0.62f, 0.92f, rm_v) * 0.16f + (is_bus_or_beater ? 0.10f : 0.0f);
+                    rough = clampf(core_r + dust_push, r_lo, 0.88f);
+                    metal = 0.0f;
+                    // Clearcoat strictly 0.0 on buses/beaters & dusty/oxidized spots; at most 0.00-0.12 on cleaner panels!
+                    if (is_bus_or_beater || rough >= 0.65f) {
+                        coat = 0.0f;
+                    } else {
+                        const float clean_t = clampf((0.65f - rough) / 0.20f, 0.0f, 1.0f);
+                        coat = clampf(c_lo + (c_hi - c_lo) * clean_t, 0.0f, 0.12f);
+                    }
                 }
-                orm[o] = u8(ao * 255.0f);
+                orm[o]   = u8(ao * 255.0f);
                 orm[o+1] = u8(rough * 255.0f);
                 orm[o+2] = u8(metal * 255.0f);
                 orm[o+3] = u8(coat * 255.0f);
             }
         }
     } else {
-        // Extract heightfield: Nano Banana high-detail (for tile/matching surface) blended with retail structure!
+        // Extract heightfield: CC0 photogrammetry albedo/detail blended with retail macro contour!
         std::vector<float> ret_lum(N), ret_smooth, nb_lum(N), nb_low;
         for (size_t i = 0; i < N; ++i) ret_lum[i] = srgb_lum(retail[i*4], retail[i*4+1], retail[i*4+2]) / 255.0f;
         box_blur_f(ret_lum, ret_smooth, w, h, 2, tile);
@@ -472,6 +598,26 @@ int main(int argc, char **argv) {
             for (size_t i = 0; i < N; ++i) {
                 nrm[i*4+0] = 128; nrm[i*4+1] = 128; nrm[i*4+2] = 255; nrm[i*4+3] = 255;
             }
+        } else if (have_cc0_nrm) {
+            // Use REAL CC0 OpenGL +Y photogrammetry normal map directly, subtly blended with retail macro slope!
+            std::vector<uint8_t> ret_nrm;
+            height_to_opengl_normal(ret_smooth, w, h, slope_scale * 0.25f, tile, ret_nrm);
+            for (size_t i = 0; i < N; ++i) {
+                const size_t o = i * 4;
+                const float cx = (cc0_nrm[o]   / 255.0f) * 2.0f - 1.0f;
+                const float cy = (cc0_nrm[o+1] / 255.0f) * 2.0f - 1.0f;
+                const float cz = std::max((cc0_nrm[o+2] / 255.0f) * 2.0f - 1.0f, 0.15f);
+                const float rx = (ret_nrm[o]   / 255.0f) * 2.0f - 1.0f;
+                const float ry = (ret_nrm[o+1] / 255.0f) * 2.0f - 1.0f;
+                float nx = cx * 0.90f + rx * 0.22f;
+                float ny = cy * 0.90f + ry * 0.22f;
+                float nz = cz;
+                const float inv = 1.0f / std::sqrt(nx * nx + ny * ny + nz * nz);
+                nrm[o]   = u8((nx * inv * 0.5f + 0.5f) * 255.0f);
+                nrm[o+1] = u8((ny * inv * 0.5f + 0.5f) * 255.0f);
+                nrm[o+2] = u8((nz * inv * 0.5f + 0.5f) * 255.0f);
+                nrm[o+3] = 255;
+            }
         } else {
             height_to_opengl_normal(hf, w, h, slope_scale, tile, nrm);
         }
@@ -483,30 +629,35 @@ int main(int argc, char **argv) {
                 const size_t i = size_t(y) * w + x;
                 const size_t o = i * 4;
                 const float hv = hf[i];
-                float ao = clampf(0.74f + 0.26f * hv, 0.55f, 1.0f);
-                float rough = clampf(r_lo + (r_hi - r_lo) * (0.28f + 0.68f * (1.0f - hv)), r_lo, r_hi);
+                const float cc0_rv = have_cc0_rough ? (cc0_rough[i] / 255.0f) : (1.0f - hv);
+                const float cc0_av = have_cc0_ao ? (cc0_ao[i] / 255.0f) : (0.76f + 0.24f * hv);
+                float ao = clampf(0.58f + 0.42f * cc0_av, 0.50f, 1.0f);
+                float rough = clampf(r_lo + (r_hi - r_lo) * cc0_rv, r_lo, r_hi);
                 float metal = 0.0f;
-                if (cls == "dirt") {
-                    ao = clampf(0.78f + 0.22f * hv, 0.62f, 1.0f);
-                    rough = clampf(r_lo + (r_hi - r_lo) * (0.25f + 0.70f * hv), r_lo, r_hi);
+                if (cls == "dirt" || cls == "grass") {
+                    ao = clampf(0.64f + 0.36f * cc0_av, 0.56f, 1.0f);
+                    rough = clampf(r_lo + (r_hi - r_lo) * (0.20f + 0.80f * cc0_rv), r_lo, r_hi);
                 } else if (cls == "hay") {
-                    ao = clampf(0.72f + 0.28f * hv, 0.58f, 1.0f);
+                    ao = clampf(0.70f + 0.30f * hv, 0.56f, 1.0f);
                     rough = clampf(r_lo + (r_hi - r_lo) * (0.35f + 0.60f * hv), r_lo, r_hi);
                 } else if (cls == "rubber") {
-                    ao = clampf(0.72f + 0.28f * hv, 0.52f, 1.0f);
+                    ao = clampf(0.62f + 0.38f * cc0_av, 0.50f, 1.0f);
                     if (is_wheel_hub && (dx * dx + dy * dy) < 0.075f) {
                         float hu = 0, sa = 0, va = 0;
                         rgb_to_hsv(retail[o], retail[o+1], retail[o+2], hu, sa, va);
-                        if (sa < 0.20f && va > 0.42f) { metal = 0.88f; rough = 0.44f; }
+                        if (sa < 0.20f && va > 0.42f) { metal = 1.00f; rough = clampf(0.35f + cc0_rv * 0.15f, 0.35f, 0.50f); }
                     }
                 } else if (cls == "metal_chrome") {
-                    ao = 0.96f; rough = clampf(r_lo + (r_hi - r_lo) * hv, r_lo, r_hi); metal = 0.98f;
+                    ao = 0.94f; rough = clampf(0.18f + cc0_rv * 0.14f, 0.18f, 0.32f); metal = 1.00f;
                 } else if (cls == "metal_rust") {
                     float hu = 0, sa = 0, va = 0;
                     rgb_to_hsv(retail[o], retail[o+1], retail[o+2], hu, sa, va);
-                    if (sa < 0.14f && va > 0.58f && !is_decal) {
-                        metal = 0.90f;
-                        rough = clampf(0.42f + (1.0f - va) * 0.25f, 0.35f, 0.55f);
+                    if (sa < 0.12f && va > 0.62f && !is_decal) {
+                        metal = 1.00f;
+                        rough = clampf(0.35f + (1.0f - va) * 0.15f + cc0_rv * 0.08f, 0.35f, 0.50f);
+                    } else {
+                        metal = 0.0f;
+                        rough = clampf(0.75f + cc0_rv * 0.17f, 0.75f, 0.92f);
                     }
                 }
                 orm[o]   = u8(ao * 255.0f);
@@ -516,11 +667,10 @@ int main(int argc, char **argv) {
             }
         }
 
-        // High-res delighted + color-matched Albedo for seamless Nano Banana tiling surfaces!
+        // High-res delighted + color-matched Albedo for seamless tiling surfaces!
         if (need_alb && std::strcmp(out_alb, "-") != 0) {
             alb.resize(N * 4);
-            if (have_nb && tile && !is_decal && (cls == "dirt" || cls == "hay" || cls == "concrete" || cls == "wood" || cls == "rubber")) {
-                // Color-transfer Nano Banana 2K/1K detail onto exact retail track palette & low-freq variation!
+            if (have_nb && tile && !is_decal && (cls == "dirt" || cls == "grass" || cls == "hay" || cls == "concrete" || cls == "asphalt" || cls == "wood" || cls == "rubber")) {
                 double r_ret = 0, g_ret = 0, b_ret = 0, r_nb = 0, g_nb = 0, b_nb = 0;
                 for (size_t i = 0; i < N; ++i) {
                     r_ret += retail[i*4]; g_ret += retail[i*4+1]; b_ret += retail[i*4+2];
@@ -528,14 +678,17 @@ int main(int argc, char **argv) {
                 }
                 r_ret /= N; g_ret /= N; b_ret /= N;
                 r_nb = std::max(r_nb / N, 1.0); g_nb = std::max(g_nb / N, 1.0); b_nb = std::max(b_nb / N, 1.0);
-                // Smooth low-freq retail color multiplier preserves track ruts/color zones while injecting 2K Nano Banana micro-texture!
                 for (size_t i = 0; i < N; ++i) {
                     const size_t o = i * 4;
                     const float nb_rel = nb_lum[i] / std::max(nb_low[i], 0.15f);
-                    // Blend retail low-freq hue with Nano Banana color-matched micro-grain (preserves track palette 100%!)
-                    const float cr = (retail[o]   * 0.55f + float(nb[o]   * (r_ret / r_nb)) * 0.45f) * clampf(0.65f + 0.35f * nb_rel, 0.72f, 1.28f);
-                    const float cg = (retail[o+1] * 0.55f + float(nb[o+1] * (g_ret / g_nb)) * 0.45f) * clampf(0.65f + 0.35f * nb_rel, 0.72f, 1.28f);
-                    const float cb = (retail[o+2] * 0.55f + float(nb[o+2] * (b_ret / b_nb)) * 0.45f) * clampf(0.65f + 0.35f * nb_rel, 0.72f, 1.28f);
+                    // Preserve warm retail dirt/track color continuity while injecting crisp fine CC0 micro-grain (no grey blotches!)
+                    const float rw = (cls == "dirt") ? 0.74f : 0.62f;
+                    const float cw = 1.0f - rw;
+                    const float micro_mod = (cls == "dirt") ? clampf(0.82f + 0.18f * nb_rel, 0.84f, 1.16f)
+                                                            : clampf(0.72f + 0.28f * nb_rel, 0.76f, 1.24f);
+                    const float cr = (retail[o]   * rw + float(nb[o]   * (r_ret / r_nb)) * cw) * micro_mod;
+                    const float cg = (retail[o+1] * rw + float(nb[o+1] * (g_ret / g_nb)) * cw) * micro_mod;
+                    const float cb = (retail[o+2] * rw + float(nb[o+2] * (b_ret / b_nb)) * cw) * micro_mod;
                     const float lum = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb;
                     float nr = cr, ng = cg, nb_c = cb;
                     if (lum < alb_lo && lum > 1.0f) {
@@ -548,10 +701,9 @@ int main(int argc, char **argv) {
                     alb[o]   = u8(nr);
                     alb[o+1] = u8(ng);
                     alb[o+2] = u8(nb_c);
-                    alb[o+3] = retail[o+3]; // Preserve exact retail alpha!
+                    alb[o+3] = retail[o+3];
                 }
             } else {
-                // Atlas/delighting-only path: 1:1 UV-locked retail pixels with gentle shadow delighting & subtle micro-detail
                 for (size_t i = 0; i < N; ++i) {
                     const size_t o = i * 4;
                     float nr = retail[o], ng = retail[o+1], nb_c = retail[o+2];

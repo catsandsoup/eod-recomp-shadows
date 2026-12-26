@@ -1319,31 +1319,31 @@ uint32_t pbr_bible_orm_for_material(const Material *mat, bool is_car_body, std::
             name_low.find("rubber") != std::string_view::npos)
             return pack_orm_u32(1.0f, 0.86f, 0.0f, 0.0f);
         if (name_low.find("chrome") != std::string_view::npos || name_low.find("bumper") != std::string_view::npos)
-            return pack_orm_u32(1.0f, 0.18f, 0.98f, 0.0f);
+            return pack_orm_u32(1.0f, 0.24f, 1.00f, 0.0f);
         if (name_low.find("fig-8") != std::string_view::npos || name_low.find("dirt") != std::string_view::npos ||
             name_low.find("mud") != std::string_view::npos)
             return pack_orm_u32(1.0f, 0.90f, 0.0f, 0.0f);
     }
     if (mat) {
         const std::string_view su = mat->surface;
-        if (su == "car_paint")     return pack_orm_u32(1.0f, 0.30f, 0.00f, 0.50f);
-        if (su == "chrome")        return pack_orm_u32(1.0f, 0.18f, 0.98f, 0.00f);
+        if (su == "car_paint")     return pack_orm_u32(1.0f, 0.62f, 0.00f, 0.05f);
+        if (su == "chrome")        return pack_orm_u32(1.0f, 0.24f, 1.00f, 0.00f);
         if (su == "metal_bare")    return (mat->metal4 >= 12u && mat->rough4 <= 8u)
-                                              ? pack_orm_u32(1.0f, 0.22f, 0.96f, 0.00f)
-                                              : pack_orm_u32(1.0f, 0.48f, 0.88f, 0.00f);
-        if (su == "metal_rusty")   return pack_orm_u32(1.0f, 0.78f, 0.00f, 0.00f);
-        if (su == "metal_painted") return pack_orm_u32(1.0f, 0.52f, 0.00f, 0.12f);
+                                              ? pack_orm_u32(1.0f, 0.26f, 1.00f, 0.00f)
+                                              : pack_orm_u32(1.0f, 0.44f, 1.00f, 0.00f);
+        if (su == "metal_rusty")   return pack_orm_u32(1.0f, 0.84f, 0.00f, 0.00f);
+        if (su == "metal_painted") return pack_orm_u32(1.0f, 0.64f, 0.00f, 0.04f);
         if (su == "rubber")        return pack_orm_u32(1.0f, 0.86f, 0.00f, 0.00f);
-        if (su == "dirt" || su == "mud" || su == "gravel" || su == "sand" || su == "grass_ground")
+        if (su == "dirt" || su == "mud" || su == "gravel" || su == "sand" || su == "grass" || su == "grass_ground")
             return pack_orm_u32(1.0f, 0.90f, 0.00f, 0.00f);
         if (su == "hay" || su == "straw") return pack_orm_u32(1.0f, 0.93f, 0.00f, 0.00f);
         if (su == "concrete" || su == "brick" || su == "rock" || su == "asphalt" || su == "wood" || su == "bark" || su == "foliage_cutout")
-            return pack_orm_u32(1.0f, 0.86f, 0.00f, 0.00f);
-        if (su == "glass")         return pack_orm_u32(1.0f, 0.12f, 0.00f, 0.00f);
+            return pack_orm_u32(1.0f, 0.88f, 0.00f, 0.00f);
+        if (su == "glass")         return pack_orm_u32(1.0f, 0.14f, 0.00f, 0.00f);
         if (su == "car_interior" || su == "fabric" || su == "plastic" || su == "sign_decal")
-            return pack_orm_u32(1.0f, 0.82f, 0.00f, 0.00f);
+            return pack_orm_u32(1.0f, 0.86f, 0.00f, 0.00f);
     }
-    return is_car_body ? pack_orm_u32(1.0f, 0.30f, 0.00f, 0.50f) : pack_orm_u32(1.0f, 0.88f, 0.00f, 0.00f);
+    return is_car_body ? pack_orm_u32(1.0f, 0.62f, 0.00f, 0.05f) : pack_orm_u32(1.0f, 0.88f, 0.00f, 0.00f);
 }
 
 void load_pbr_pack() {
@@ -3899,6 +3899,16 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
             }
         };
 
+        struct GbufTrackDraw {
+            GbufPipe pipe;
+            plume::RenderDescriptorSet *ds;
+            size_t obj_idx;
+            uint32_t part_idx;
+            uint32_t orm_u32;
+            uint32_t pbr_flg;
+        };
+        static std::vector<GbufTrackDraw> gbuf_track_draws;
+        gbuf_track_draws.clear();
         select_gbuf_pipe(GbufPipe::Plain);
         if (have_cooked) {
             const float vp_cx_f[4] = {float(vp[0][0]), float(vp[0][1]), float(vp[0][2]), float(vp[0][3])};
@@ -3906,18 +3916,7 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
             const float vp_cz_f[4] = {float(vp[2][0]), float(vp[2][1]), float(vp[2][2]), float(vp[2][3])};
             const float vp_cw_f[4] = {float(vp[3][0]), float(vp[3][1]), float(vp[3][2]), float(vp[3][3])};
             const auto frust = world_visibility::frustum6_from_clip_rows(vp_cx_f, vp_cy_f, vp_cz_f, vp_cw_f);
-
-            // Sort Pass 1B track draws by (GbufPipe, DescriptorSet) to eliminate per-draw pipeline & descriptor thrashing!
-            struct GbufTrackDraw {
-                GbufPipe pipe;
-                plume::RenderDescriptorSet *ds;
-                size_t obj_idx;
-                uint32_t part_idx;
-                uint32_t orm_u32;
-                uint32_t pbr_flg;
-            };
-            static std::vector<GbufTrackDraw> gbuf_track_draws;
-            gbuf_track_draws.clear();
+            const bool dbg_missing = (dbg_mode == 8);
             const size_t n_obj = cooked_world->object_count();
             for (size_t oi = 0; oi < n_obj; ++oi) {
                 if (!cooked_world->object_alive(oi)) continue;
@@ -3966,6 +3965,8 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
                         want_pipe = GbufPipe::Ate;
                         want_ds = ds;
                     }
+                    if (dbg_missing && (want_pipe == GbufPipe::Plain || want_pipe == GbufPipe::Ate))
+                        pbr_flg |= 4u;
                     gbuf_track_draws.push_back({want_pipe, want_ds, oi, pi, orm_u32, pbr_flg});
                 }
             }
@@ -4015,7 +4016,65 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
                 want_pipe = GbufPipe::Ate;
                 want_ds = caster.ate_set;
             }
+            if (dbg_mode == 8 && (want_pipe == GbufPipe::Plain || want_pipe == GbufPipe::Ate))
+                pbr_flg |= 4u;
             gbuf_caster_draws.push_back({want_pipe, want_ds, ci, pbr_flg});
+        }
+        // One-shot live runtime PBR coverage dump when dbg_pbr_missing (debug_mode == 8) is active!
+        if (dbg_mode == 8) {
+            static uint64_t last_dump_frame = ~0ull;
+            if (last_dump_frame != input.shadow.frame) {
+                last_dump_frame = input.shadow.frame;
+                if (FILE *fp = std::fopen("/Users/monty/.gemini/antigravity/brain/0e1b5f34-eaf9-452a-89d2-14d7373e18e1/scratch/anoka_runtime_pbr_audit.tsv", "w")) {
+                    std::fprintf(fp, "role\tmapped\tdraws\tw\th\tsurface\tmat_id\ttex_key\n");
+                    struct StatRow { std::string role; bool mapped; uint32_t draws; uint32_t w; uint32_t h; std::string surf; std::string id; uint64_t tkey; };
+                    std::unordered_map<uint64_t, StatRow> seen;
+                    auto rec_tex = [&](const char *role, const Texture *tx, bool mapped) {
+                        const uint64_t t_id = tx ? (tx->key ? tx->key : static_cast<uint64_t>(reinterpret_cast<uintptr_t>(tx))) : 0ull;
+                        const uint64_t k = t_id ^ (uint64_t(role[0]) << 56) ^ (mapped ? (1ull << 63) : 0ull);
+                        auto &r = seen[k];
+                        if (r.draws == 0) {
+                            r.role = role;
+                            r.mapped = mapped;
+                            r.w = tx ? tx->w : 0;
+                            r.h = tx ? tx->h : 0;
+                            r.tkey = tx ? tx->key : 0ull;
+                            if (tx && tx->mat >= 0 && size_t(tx->mat) < g_mats.size()) {
+                                r.surf = g_mats[size_t(tx->mat)].surface;
+                                r.id = g_mats[size_t(tx->mat)].id;
+                            } else {
+                                r.surf = "unmatched";
+                                r.id = "-";
+                            }
+                        }
+                        r.draws++;
+                    };
+                    if (have_cooked) {
+                        for (const auto &gd : gbuf_track_draws) {
+                            const auto &part = cooked_world->mesh_parts[gd.part_idx];
+                            const Texture *tx = nullptr;
+                            if (part.material < cooked_world->materials.size()) {
+                                const uint32_t ti = cooked_world->materials[part.material].texture;
+                                if (ti < ct.textures.size()) tx = ct.textures[ti].get();
+                            }
+                            rec_tex("PASS_TRACK", tx, gd.pipe == GbufPipe::Pbr || gd.pipe == GbufPipe::PbrAte);
+                        }
+                    }
+                    for (const auto &cd : gbuf_caster_draws) {
+                        const SunCaster &c = input.casters[cd.idx];
+                        const char *role = (c.pass_tag == RenderPassTag::PASS_VEHICLE) ? "PASS_VEHICLE" : "PASS_PROP";
+                        rec_tex(role, c.tex, cd.pipe == GbufPipe::Pbr || cd.pipe == GbufPipe::PbrAte);
+                    }
+                    for (const auto &kv : seen) {
+                        const auto &r = kv.second;
+                        std::fprintf(fp, "%s\t%d\t%u\t%u\t%u\t%s\t%s\t%016llx\n",
+                                     r.role.c_str(), r.mapped ? 1 : 0, r.draws, r.w, r.h,
+                                     r.surf.c_str(), r.id.c_str(),
+                                     (unsigned long long)r.tkey);
+                    }
+                    std::fclose(fp);
+                }
+            }
         }
         std::sort(gbuf_caster_draws.begin(), gbuf_caster_draws.end(), [](const GbufCasterDraw &a, const GbufCasterDraw &b) {
             if (a.pipe != b.pipe) return uint32_t(a.pipe) < uint32_t(b.pipe);
@@ -9329,7 +9388,7 @@ bool toggle_look() {
 }
 
 void shadow_debug_set(int mode) {
-    g_shadow_debug_mode.store(std::clamp(mode, 0, 7), std::memory_order_relaxed);
+    g_shadow_debug_mode.store(std::clamp(mode, 0, 8), std::memory_order_relaxed);
 }
 int shadow_debug_get() {
     return g_shadow_debug_mode.load(std::memory_order_relaxed);

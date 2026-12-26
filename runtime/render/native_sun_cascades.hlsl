@@ -216,7 +216,9 @@ GbufPixelOut gbuf_ps_common(GbufOut i, bool sample_pbr) {
 
     const uint packed_orm = asuint(sun.transition.z);
     const uint packed_flg = asuint(sun.transition.w);
-    float4 orm = (packed_orm != 0u) ? unpack_orm_u32(packed_orm) : float4(1.0, (kind > 1.5 ? 0.30 : 0.88), 0.0, (kind > 1.5 ? 0.50 : 0.0));
+    // Unmapped fallback constants: rough weathered derby metal (0.62 rough, 0.05 coat) on vehicles,
+    // strictly matte (>=0.85 rough, 0.0 coat) on track/dirt/props!
+    float4 orm = (packed_orm != 0u) ? unpack_orm_u32(packed_orm) : float4(1.0, (kind > 1.5 ? 0.62 : 0.88), 0.0, (kind > 1.5 ? 0.05 : 0.0));
 
     if (sample_pbr) {
         if ((packed_flg & 1u) != 0u) {
@@ -233,6 +235,9 @@ GbufPixelOut gbuf_ps_common(GbufOut i, bool sample_pbr) {
                 N_out = perturb_normal_opengl_y(N_out, i.wpos, i.uv, tn_s, nstr);
             }
         }
+    } else if ((packed_flg & 4u) != 0u) {
+        // dbg_pbr_missing sentinel: unmistakable (1, 0, 1, 1) marks any 3D draw hitting PBR fallback!
+        orm = float4(1.0, 0.0, 1.0, 1.0);
     }
 
     // Encode surface tag in w:
@@ -1026,27 +1031,28 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
     // LAYER 2A: READ PER-PIXEL PBR ORM + WORLD-SPACE 1K MICRO-DETAIL + KAPLANYAN/HILL SPECULAR AA
     // ------------------------------------------------------------------------
     const float4 raw_orm = gbuf_mat.Load(int3(spx, 0));
+    const bool is_pbr_fallback_dbg = (raw_orm.r > 0.99 && raw_orm.g < 0.01 && raw_orm.b > 0.99);
     float micro_ao         = clamp(raw_orm.r, 0.35, 1.0);
     float rough_base       = clamp(raw_orm.g, 0.08, 0.98);
     const float metallic   = saturate(raw_orm.b);
     const float clearcoat  = saturate(raw_orm.a);
 
-    // 5K-Crisp Near-Field World-Space Micro-Detail Normal & Roughness Overlay (<35m, terrain/matte props only!)
+    // 5K-Crisp Near-to-Mid World-Space Micro-Detail Normal & Roughness Overlay (<52m, terrain/matte props only!)
     // Strictly gated OFF on car_paint, chrome, and decals (clearcoat < 0.05 && metallic < 0.10 && rough_base >= 0.72).
-    const bool is_horiz = (abs(N.y) >= 0.55);
-    const float2 det_uv = is_horiz ? (world_pos.xz * 0.42) : (float2(world_pos.x + world_pos.z, world_pos.y) * 0.55);
+    const bool is_horiz = (abs(N.y) >= 0.45);
+    const float2 det_uv = is_horiz ? (world_pos.xz * 0.46) : (float2(world_pos.x + world_pos.z, world_pos.y) * 0.55);
     const float4 det_s = micro_detail_tex.Sample(micro_detail_smp, det_uv);
-    const float det_fade = (1.0 - smoothstep(14.0, 35.0, z_c)) * smoothstep(0.70, 0.82, rough_base) *
+    const float det_fade = (1.0 - smoothstep(20.0, 52.0, z_c)) * smoothstep(0.68, 0.80, rough_base) *
                            (1.0 - step(0.10, metallic)) * (1.0 - step(0.05, clearcoat)) * step(0.05, gb_n.w);
     if (det_fade > 0.005) {
-        const float2 dn_xy = (det_s.rg * 2.0 - 1.0) * (0.28 * det_fade);
+        const float2 dn_xy = (det_s.rg * 2.0 - 1.0) * ((is_horiz ? 0.32 : 0.24) * det_fade);
         const float3 up_ref = is_horiz ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
         const float3 t_det = normalize(cross(up_ref, N));
         const float3 b_det = cross(N, t_det);
         N = normalize(N + t_det * dn_xy.x + b_det * dn_xy.y);
         if (dot(N, V) < 0.0) N = normalize(N - V * (dot(N, V) - 0.02));
-        rough_base = clamp(rough_base + (det_s.b - 0.5) * 0.10 * det_fade, 0.78, 0.98);
-        micro_ao = clamp(micro_ao * lerp(1.0, clamp(det_s.a, 0.80, 1.0), det_fade), 0.35, 1.0);
+        rough_base = clamp(rough_base + (det_s.b - 0.5) * 0.14 * det_fade, 0.78, 0.98);
+        micro_ao = clamp(micro_ao * lerp(1.0, clamp(det_s.a, 0.78, 1.0), det_fade), 0.35, 1.0);
     }
 
     // Debug Mode 4: Final World-Space Normals Audit (includes OpenGL +Y normal map + 1K micro-detail!)
@@ -1063,7 +1069,7 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
     const float alpha_raw = rough_base * rough_base;
     const float alpha = sqrt(clamp(alpha_raw * alpha_raw + kernel_r2, 0.0004, 0.9604));
     const float roughness = sqrt(alpha);
-    const float coat_rough = sqrt(clamp(0.14 * 0.14 + kernel_r2 * 0.85, 0.014, 0.72));
+    const float coat_rough = sqrt(clamp(0.24 * 0.24 + kernel_r2 * 0.85, 0.040, 0.78));
     const float coat_alpha = coat_rough * coat_rough;
 
     // Debug Mode 5: PBR Roughness Audit (clamped perceptual roughness after Specular AA)
@@ -1249,5 +1255,13 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
     }
 
     const float3 final_lin = (indirect_diff + indirect_spec + direct_diff + direct_spec) * gi_comp.sun_col_exp.w;
-    return float4(soft_hdr_to_srgb(final_lin), 1.0);
+    const float3 final_srgb = soft_hdr_to_srgb(final_lin);
+    // Debug Mode 8 (dbg_pbr_missing): tint every 3D draw hitting PBR fallback bright magenta!
+    if (sun.surface.z >= 7.5 && sun.surface.z < 8.5) {
+        if (is_pbr_fallback_dbg) {
+            return float4(lerp(final_srgb, float3(1.0, 0.0, 0.85), 0.72), 1.0);
+        }
+        return float4(lerp(final_srgb, float3(0.05, 0.95, 0.35), 0.14), 1.0);
+    }
+    return float4(final_srgb, 1.0);
 }

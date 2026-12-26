@@ -32,10 +32,12 @@ class PipelineCache {
 public:
     // The caller's device must outlive this cache. All calls are on one render thread.
     bool initialize(plume::RenderDevice &device,
-                    plume::RenderFormat format = plume::RenderFormat::R8G8B8A8_UNORM);
+                    plume::RenderFormat format = plume::RenderFormat::R8G8B8A8_UNORM,
+                    bool hdr_fx_mode = false);
     plume::RenderPipelineLayout *layout() const { return layout_.get(); }
     plume::RenderPipeline *pipeline(uint32_t key);
     uint32_t prewarm_classic_pipelines(bool with_modern_twin = false);
+    uint32_t prewarm_hdr_fx_pipelines();
     size_t size() const { return pipelines_.size(); }
     uint32_t prewarmed_count() const { return prewarmed_count_; }
     uint32_t runtime_compiles() const { return runtime_compiles_; }
@@ -46,12 +48,13 @@ private:
 
     plume::RenderDevice *device_ = nullptr;
     plume::RenderFormat format_ = plume::RenderFormat::UNKNOWN;
+    bool hdr_fx_mode_ = false;
     bool dynamic_depth_bias_ = false;
     bool prewarming_ = false;
     uint32_t prewarmed_count_ = 0;
     uint32_t runtime_compiles_ = 0;
     std::unique_ptr<plume::RenderPipelineLayout> layout_;
-    std::unique_ptr<plume::RenderShader> vs_, ps_, vs_modern_, ps_modern_, ps_modern_scene_, vs_static_queue_;
+    std::unique_ptr<plume::RenderShader> vs_, ps_, ps_hdr_fx_, vs_modern_, ps_modern_, ps_modern_scene_, vs_static_queue_;
     std::unique_ptr<plume::RenderShader> vs_bootstrap_quad_, ps_bootstrap_quad_;
     std::unique_ptr<plume::RenderShader> vs_vfx_billboard_;
     std::unordered_map<uint32_t, std::unique_ptr<plume::RenderPipeline>> pipelines_;

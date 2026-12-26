@@ -457,3 +457,50 @@ POut ps_main(VOut i) {
     o.factor = float4(0, 0, 0, saturate(c / 128.0));
     return o;
 }
+
+// Layer 7 True Linear HDR Deferred FX Pixel Shader (renders PASS_PARTICLE & PASS_FLARE directly
+// into R16G16B16A16_FLOAT hdr_color with exact PS2 alpha-test & dual-source blend parity!).
+// obj.light.w carries the explicit physical linear HDR radiance multiplier (unused when !M_SPEC).
+POut ps_hdr_fx(VOut i) {
+    const uint m = obj.mode.x;
+    float3 v = i.c.rgb;
+    float va = i.c.a;
+    float3 rgb;
+    float a;
+    if (m & M_TME) {
+        float4 t = (obj.mode.z & 0x80000000u) ? round(tex.Sample(smp, i.uv) * 255.0) : gs_sample(i.uv, i.w);
+        const uint tfx = (m >> M_TFX_SHIFT) & 3;
+        const bool tcc = (m & M_TCC) != 0;
+        if (tfx == 0) {
+            rgb = floor(t.rgb * v / 128.0);
+            a = tcc ? floor(t.a * va / 128.0) : va;
+        } else if (tfx == 1) {
+            rgb = t.rgb;
+            a = tcc ? t.a : va;
+        } else {
+            rgb = floor(t.rgb * v / 128.0) + va;
+            a = tcc ? (tfx == 2 ? t.a + va : t.a) : va;
+        }
+    } else {
+        rgb = v;
+        a = va;
+    }
+    rgb = min(rgb, 255.0);
+    a = min(a, 255.0);
+    if (m & M_ATE) {
+        const bool pass = alpha_pass(a, (m >> M_ATST_SHIFT) & 7, (float)(obj.mode.y & 0xFF));
+        if (m & M_FAILED) {
+            if (pass) discard;
+        } else if (!pass && (m & M_AFAIL_DISCARD)) {
+            discard;
+        }
+    }
+    const float3 srgb = saturate(rgb / 255.0);
+    const float3 lin = (srgb <= 0.04045) ? (srgb / 12.92) : pow(max((srgb + 0.055) / 1.055, 0.0), 2.4);
+    const float hdr_gain = clamp(obj.light.w, 0.05, 16.0);
+    POut o;
+    o.color = float4(lin * hdr_gain, a / 255.0);
+    const float c = (m & M_CFIX) ? (float)(obj.mode.z & 0xFF) : a;
+    o.factor = float4(0, 0, 0, saturate(c / 128.0));
+    return o;
+}

@@ -488,6 +488,7 @@ struct Renderer {
         std::vector<uint8_t> tex_additive;
         std::vector<uint8_t> tex_fake_shadow;
         std::vector<uint8_t> tex_non_caster;
+        std::vector<uint8_t> tex_emissive_lamp;
         float ground_rgb[3] = {0.26f, 0.21f, 0.16f};
         float sky_top_rgb[3] = {0.22f, 0.42f, 0.80f};
         float sky_hor_rgb[3] = {0.58f, 0.68f, 0.82f};
@@ -4265,26 +4266,38 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
                 }
                 if (frust.valid && world_visibility::aabb_outside_frustum_simd(frust, cooked_world->world_aabbs[oi].min, cooked_world->world_aabbs[oi].max))
                     continue;
-                const uint32_t p_begin = mdl.first_part, p_end = mdl.first_blend_part;
+                const uint32_t p_begin = mdl.first_part;
+                const uint32_t p_end = mdl.first_part + mdl.part_count;
                 if (p_begin >= p_end) continue;
                 for (uint32_t pi = p_begin; pi < p_end && pi < cooked_world->mesh_parts.size(); ++pi) {
                     const auto &part = cooked_world->mesh_parts[pi];
                     if (!part.index_count) continue;
                     bool is_cutout = false;
+                    bool is_emissive_lamp = false;
                     Texture *ctex = nullptr;
                     if (part.material < cooked_world->materials.size()) {
                         const auto &mat = cooked_world->materials[part.material];
-                        if (mat.alpha == eod::assets::AlphaKind::Cutout) is_cutout = true;
-                        else if (mat.alpha != eod::assets::AlphaKind::Opaque) continue;
-                        if (mat.texture < ct.tex_non_caster.size() && ct.tex_non_caster[mat.texture]) continue;
+                        if (mat.texture < ct.tex_emissive_lamp.size() && ct.tex_emissive_lamp[mat.texture]) {
+                            is_emissive_lamp = true;
+                        }
+                        if (is_emissive_lamp) {
+                            is_cutout = (mat.alpha != eod::assets::AlphaKind::Opaque);
+                        } else {
+                            if (pi >= mdl.first_blend_part) continue;
+                            if (mat.alpha == eod::assets::AlphaKind::Cutout) is_cutout = true;
+                            else if (mat.alpha != eod::assets::AlphaKind::Opaque) continue;
+                            if (mat.texture < ct.tex_non_caster.size() && ct.tex_non_caster[mat.texture]) continue;
+                        }
                         if (mat.texture < ct.textures.size()) ctex = ct.textures[mat.texture].get();
                         if (is_cutout && !ctex) continue;
+                    } else if (pi >= mdl.first_blend_part) {
+                        continue;
                     }
                     const uint32_t orm_u32 = (ctex && ctex->pbr_packed_orm) ? ctex->pbr_packed_orm : pack_orm_u32(1.0f, 0.88f, 0.0f, 0.0f);
                     const uint8_t clamp_mask = (ctex && ctex->pbr_pack_idx >= 0 && size_t(ctex->pbr_pack_idx) < g_pbr_pack.size())
                         ? g_pbr_pack[size_t(ctex->pbr_pack_idx)].uv_clamp : 0u;
-                    uint32_t pbr_flg = 0u;
-                    plume::RenderDescriptorSet *pbr_ds = (ctex && maps.gbuf_pbr_pipeline) ? gbuf_pbr_set(ctex, clamp_mask, pbr_flg) : nullptr;
+                    uint32_t pbr_flg = is_emissive_lamp ? 8u : 0u;
+                    plume::RenderDescriptorSet *pbr_ds = (!is_emissive_lamp && ctex && maps.gbuf_pbr_pipeline) ? gbuf_pbr_set(ctex, clamp_mask, pbr_flg) : nullptr;
                     GbufPipe want_pipe = GbufPipe::Plain;
                     plume::RenderDescriptorSet *want_ds = nullptr;
                     if (pbr_ds) {
@@ -4296,7 +4309,7 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
                         want_pipe = GbufPipe::Ate;
                         want_ds = ds;
                     }
-                    if (dbg_missing && (want_pipe == GbufPipe::Plain || want_pipe == GbufPipe::Ate))
+                    if (dbg_missing && !is_emissive_lamp && (want_pipe == GbufPipe::Plain || want_pipe == GbufPipe::Ate))
                         pbr_flg |= 4u;
                     gbuf_track_draws.push_back({want_pipe, want_ds, oi, pi, orm_u32, pbr_flg});
                 }
@@ -4462,9 +4475,9 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
     ubo.sun_dir_int[0] = float(input.sun[0]);
     ubo.sun_dir_int[1] = float(input.sun[1]);
     ubo.sun_dir_int[2] = float(input.sun[2]);
-    // GAP 8B: Strong sunny daylight Key-to-Fill ratio (~5:1 linear), softened cleanly on Overcast tracks (GAP 4B)
-    const float clear_sun_int = 4.25f + 0.30f * dusk_t;
-    const float overcast_sun_int = 1.45f;
+    // Calibrated ~75-80% direct sun / ~20-25% cool sky fill on clear daytime tracks (sunlit dirt ~0.35-0.55 linear before AgX)
+    const float clear_sun_int = 4.65f + 0.30f * dusk_t;
+    const float overcast_sun_int = 1.65f;
     ubo.sun_dir_int[3] = is_day ? (clear_sun_int * (1.0f - overcast_t) + overcast_sun_int * overcast_t) : 1.45f;
 
     // GAP 8C: Warm-Sun Key (creamy daylight / golden dusk) blended with real track VU1 dir light color
@@ -4494,7 +4507,22 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
     ubo.sun_col_exp[0] = sun_r;
     ubo.sun_col_exp[1] = sun_g;
     ubo.sun_col_exp[2] = sun_b;
-    ubo.sun_col_exp[3] = is_day ? 1.06f : 1.08f;
+    // Per-track physical Exposure EV (decouples midday dirt/concrete from night stadiums under neutral AgX 1.0!)
+    float track_ev = is_day ? 0.94f : 1.18f;
+    if (cooked_world) {
+        std::string tn(cooked_world->name());
+        for (char &ch : tn) if (ch >= 'a' && ch <= 'z') ch = char(ch - 'a' + 'A');
+        if (is_day) {
+            if (tn.find("EAGAN") != std::string::npos || tn.find("MANKATO") != std::string::npos ||
+                tn.find("DENNISON") != std::string::npos) track_ev = 0.86f;
+            else if (tn.find("DUNDAS") != std::string::npos) track_ev = 1.00f;
+            else track_ev = 0.94f; // Woodly/Afton, Welch, Spring 1, Homebase
+        } else {
+            if (tn.find("HASTINGS") != std::string::npos || tn.find("KENYON") != std::string::npos) track_ev = 1.32f;
+            else track_ev = 1.20f; // Anoka, Gilroy, Baxter, Bemidji
+        }
+    }
+    ubo.sun_col_exp[3] = track_ev;
 
     maps.last_is_day = is_day;
     maps.last_night_towers.clear();
@@ -4545,9 +4573,9 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
             }
         }
         ubo.sky_top_amb[0] = st[0]; ubo.sky_top_amb[1] = st[1]; ubo.sky_top_amb[2] = st[2];
-        // Clear sunny day uses 0.62 indirect fill so sunlit-vs-cool-blue-shadow separation is unmistakable;
-        // Overcast lifts indirect fill to 1.02 so cloudy tracks look soft & balanced!
-        ubo.sky_top_amb[3] = 0.62f * (1.0f - overcast_t) + 1.02f * overcast_t;
+        // Clear sunny day uses 0.48 indirect fill (~75-80% direct sun / ~20-25% cool blue sky fill);
+        // Overcast lifts indirect fill to 0.88 so cloudy tracks stay soft & balanced!
+        ubo.sky_top_amb[3] = 0.48f * (1.0f - overcast_t) + 0.88f * overcast_t;
         ubo.sky_hor_fog[0] = sh[0]; ubo.sky_hor_fog[1] = sh[1]; ubo.sky_hor_fog[2] = sh[2];
         ubo.sky_hor_fog[3] = 0.0f;
         const float gl = std::max(0.2126f * ct.ground_rgb[0] + 0.7152f * ct.ground_rgb[1] + 0.0722f * ct.ground_rgb[2], 0.04f);
@@ -4581,27 +4609,26 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
                 gt.params[3] = float(ti);
                 gt.pos_r[0]  = float(nt.world_pos[0]); gt.pos_r[1] = float(nt.world_pos[1]); gt.pos_r[2] = float(nt.world_pos[2]);
                 // Arena-calibrated motivated stadium floodlight throw radius:
-                // Tight 28-32m pools on compact stadiums (Anoka) so unlit infield grass stays dark,
-                // scaling cleanly up to 48-54m on wide fairground ovals (Hastings) where poles sit 45-65m out!
+                // Sweeps smoothly across both the banked oval AND infield without blowing out outer concrete walls!
                 const float pole_h = std::max(10.0f, float(nt.world_pos[1] - origin[1]));
                 const float hdx = float(nt.world_pos[0] - origin[0]);
                 const float hdz = float(nt.world_pos[2] - origin[2]);
                 const float hdist = std::sqrt(hdx * hdx + hdz * hdz);
                 const float eff_r = (pole_h >= 17.5f)
-                    ? std::clamp(std::max(pole_h * 2.50f, hdist * 0.85f), 42.0f, 56.0f)
-                    : std::clamp(pole_h * 1.95f, 26.0f, 34.0f);
+                    ? std::clamp(std::max(pole_h * 2.65f, hdist * 0.92f), 46.0f, 64.0f)
+                    : std::clamp(std::max(pole_h * 2.55f, hdist * 0.78f), 36.0f, 48.0f);
                 gt.pos_r[3]  = eff_r;
                 // Warm stadium halide/sodium key lamps contrasting cleanly against cool deep-indigo night fill!
-                // True physical fixture power scaled by pole tower class (tall outer masts vs shorter infield poles)
                 const bool warm = (ti & 1u) == 0u;
-                gt.col_i[0]  = warm ? 1.15f : 1.04f;
+                gt.col_i[0]  = warm ? 1.14f : 1.04f;
                 gt.col_i[1]  = warm ? 0.98f : 0.99f;
-                gt.col_i[2]  = warm ? 0.74f : 0.87f;
-                // Down-weight far back-side poles (>60m away on compact tracks) so unlit infield never gets washed!
+                gt.col_i[2]  = warm ? 0.75f : 0.88f;
+                // Balanced tower power (paired with soft distance clamp in HLSL so walls never clip white,
+                // while oval + infield receive rich sweeping stadium pools!)
                 const float prox_w = (pole_h >= 17.5f)
-                    ? (0.75f + 0.45f * float(nt.weight))
-                    : std::clamp(float(nt.weight) * 1.35f, 0.22f, 1.05f);
-                gt.col_i[3]  = (pole_h >= 17.5f ? 22.0f : 12.5f) * prox_w;
+                    ? (0.78f + 0.35f * float(nt.weight))
+                    : std::clamp(0.42f + 0.72f * float(nt.weight), 0.42f, 1.10f);
+                gt.col_i[3]  = (pole_h >= 17.5f ? 15.5f : 12.0f) * prox_w;
                 maps.last_night_towers.push_back({{gt.pos_r[0], gt.pos_r[1], gt.pos_r[2]}, eff_r, float(nt.weight)});
             }
         }
@@ -4675,7 +4702,7 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
         ubo.hdri_meta[0] = yaw;
         ubo.hdri_meta[1] = float(std::max(1u, hdri->spec_mips) - 1u);
         ubo.hdri_meta[2] = float(hflags);
-        ubo.hdri_meta[3] = is_day ? 0.92f : 1.00f;
+        ubo.hdri_meta[3] = is_day ? 1.14f : 1.18f;
         std::memcpy(ubo.hdri_hor, hdri->horizon_tint, sizeof ubo.hdri_hor);
         std::memcpy(ubo.hdri_sh9, hdri->sh9, sizeof ubo.hdri_sh9);
     } else {
@@ -4845,9 +4872,10 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
             if (is_sky_card) {
                 hdr_gain = is_day ? 1.0f : 0.72f;
             } else if (it.p.pass_tag == RenderPassTag::PASS_FLARE) {
-                hdr_gain = is_day ? 3.2f : 4.8f;
+                // True HDR emissive (> 10.0 at night) so stadium floodlight flares bloom cleanly through Karis + AgX!
+                hdr_gain = is_day ? 3.2f : 13.5f;
             } else if (is_add) {
-                hdr_gain = is_day ? 2.4f : 3.4f;
+                hdr_gain = is_day ? 2.4f : 4.2f;
             }
             fpc.light[3] = hdr_gain;
 
@@ -8861,6 +8889,7 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
     ct.tex_additive.clear();
     ct.tex_fake_shadow.clear();
     ct.tex_non_caster.clear();
+    ct.tex_emissive_lamp.clear();
     ct.ground_rgb[0] = 0.26f; ct.ground_rgb[1] = 0.21f; ct.ground_rgb[2] = 0.16f;
     ct.sky_top_rgb[0] = 0.22f; ct.sky_top_rgb[1] = 0.42f; ct.sky_top_rgb[2] = 0.80f;
     ct.sky_hor_rgb[0] = 0.58f; ct.sky_hor_rgb[1] = 0.68f; ct.sky_hor_rgb[2] = 0.82f;
@@ -8944,6 +8973,7 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
     ct.tex_additive.assign(textures.size(), 0u);
     ct.tex_fake_shadow.assign(textures.size(), 0u);
     ct.tex_non_caster.assign(textures.size(), 0u);
+    ct.tex_emissive_lamp.assign(textures.size(), 0u);
     double grd_sum[3] = {0.0, 0.0, 0.0};
     uint32_t grd_cnt = 0;
     double sky_sum[3] = {0.0, 0.0, 0.0};
@@ -8955,17 +8985,21 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
     uint32_t uploaded_tex = 0;
     for (size_t i = 0; i < textures.size(); ++i) {
         const auto &td = textures[i];
+        bool strip_skyline_bg = false;
         {
             std::string_view sv = room ? std::string_view{} : world->str(td.name);
             std::string low;
             low.reserve(sv.size());
             for (unsigned char c : sv) low.push_back(char(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c));
+            strip_skyline_bg = (!room && low == "skylin2.tex");
             const bool is_add = (low == "light.tex" || low == "light2.tex" ||
                                  low.find("flare") != std::string::npos ||
                                  low.find("glow") != std::string::npos ||
-                                 // Light on solid black in the disc's tracks (bridge stars, lamps, lens spots): without adding, a black square.
+                                 // Light on solid black in the disc's tracks (bridge stars, lamps, lens spots)
+                                 // + Anoka opaque night skyline cards (skylblur/skylin2) so dark edges vanish seamlessly!
                                  low == "glare.tex" || low == "lt-1.tex" || low == "redlight.tex" ||
-                                 low == "ma-blit3.tex" || low == "lensf.tex" || low == "lensf2.tex");
+                                 low == "ma-blit3.tex" || low == "lensf.tex" || low == "lensf2.tex" ||
+                                 low == "skylblur.tex" || low == "skylin2.tex");
             if (is_add) ct.tex_additive[i] = 1u;
             const int32_t midx = material_of({td.index_key, td.palette_key, td.width, td.height});
             const std::string_view surf = (midx >= 0) ? std::string_view(g_mats[(size_t)midx].surface) : std::string_view{};
@@ -8979,7 +9013,18 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
                                  low.find("cloud") != std::string_view::npos ||
                                  low.find("horizon") != std::string_view::npos ||
                                  low.find("ho-") != std::string_view::npos);
-            const bool is_non_caster = is_add || ct.tex_fake_shadow[i] || is_sky ||
+            // Genuine stadium floodlight bulb banks ONLY (never metal poles like in-lite.tex / lit2.tex / lpole*!)
+            const bool is_lamp_fixture = (!is_sky && !ct.tex_fake_shadow[i] &&
+                                          low != "trklites.tex" && low != "trklite1.tex" &&
+                                          low != "in-lite.tex" && low != "lit2.tex" &&
+                                          low.find("pole") == std::string_view::npos &&
+                                          (surf == "emissive_light" || low == "lamp.tex" || low == "ma-lite3.tex" ||
+                                           low == "hywlite1.tex" || low == "twrlite1.tex" || low == "litefl2.tex" ||
+                                           low == "ma-blit3.tex" || low == "an-flt01.tex" || low == "an-flt03.tex" ||
+                                           low == "glare.tex" || low == "lt-1.tex" || low == "redlight.tex" ||
+                                           low == "light.tex" || low == "light2.tex"));
+            if (is_lamp_fixture) ct.tex_emissive_lamp[i] = 1u;
+            const bool is_non_caster = is_add || ct.tex_fake_shadow[i] || is_sky || is_lamp_fixture ||
                                        surf == "water" || surf == "glass" || surf == "emissive_light" || surf == "fx" ||
                                        low.find("water") != std::string_view::npos ||
                                        low.find("lite") != std::string_view::npos ||
@@ -9025,8 +9070,21 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
             if (src_off + mip_bytes > texels.size()) break;
             const uint8_t *src = reinterpret_cast<const uint8_t *>(texels.data()) + src_off;
             uint8_t *out = dst + t->offset[l];
-            for (uint32_t y = 0; y < lh; ++y)
-                std::memcpy(out + size_t(y) * dst_row, src + size_t(y) * src_row, src_row);
+            for (uint32_t y = 0; y < lh; ++y) {
+                uint8_t *drow = out + size_t(y) * dst_row;
+                const uint8_t *srow = src + size_t(y) * src_row;
+                if (strip_skyline_bg) {
+                    for (uint32_t x = 0; x < lw; ++x) {
+                        const uint8_t r = srow[x * 4 + 0], g = srow[x * 4 + 1], b = srow[x * 4 + 2];
+                        drow[x * 4 + 0] = (r > 36u) ? uint8_t(r - 36u) : 0u;
+                        drow[x * 4 + 1] = (g > 40u) ? uint8_t(g - 40u) : 0u;
+                        drow[x * 4 + 2] = (b > 48u) ? uint8_t(b - 48u) : 0u;
+                        drow[x * 4 + 3] = srow[x * 4 + 3];
+                    }
+                } else {
+                    std::memcpy(drow, srow, src_row);
+                }
+            }
             src_off = (src_off + mip_bytes + (eod::assets::kSectionAlign - 1u)) & ~(size_t(eod::assets::kSectionAlign) - 1u);
         }
         t->staging->unmap();

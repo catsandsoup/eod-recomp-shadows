@@ -264,12 +264,15 @@ GbufPixelOut gbuf_ps_common(GbufOut i, bool sample_pbr) {
     }
 
     // Encode surface tag in w:
-    //   0.0         = unlit / sky / water / glass / emissive / HUD (100% untouched)
+    //   0.0          = unlit / sky / water / glass / backdrop / HUD (clean passthrough)
     //   +0.25..+1.35 = static track or prelit prop (baked vertex luminance for anti-double-darkening)
-    //   -1.0        = dynamic matte vehicle/prop (tires, interiors, bumpers)
-    //   -2.0        = dynamic car body / painted metal
+    //   -1.0         = dynamic matte vehicle/prop (tires, interiors, bumpers)
+    //   -2.0         = dynamic car body / painted metal
+    //   -3.0         = explicit stadium light-bank emissive fixture (HDR > 10.0 at night!)
     float w_tag = 1.0;
-    if (is_static_track || (kind < 1.5 && is_prelit)) {
+    if ((packed_flg & 8u) != 0u) {
+        w_tag = -3.0;
+    } else if (is_static_track || (kind < 1.5 && is_prelit)) {
         w_tag = is_prelit ? clamp(i.vlum, 0.25, 1.35) : 1.0;
     } else {
         w_tag = (kind > 1.5) ? -2.0 : -1.0;
@@ -686,11 +689,11 @@ void compute_horizon_gtao_bent(int2 px, float3 rel_w, float3 N_world, float z_ce
     out_bent = N_world;
     if (z_center > 52.0) return;
 
-    // Tight world-space AO radius (0.78m) keeps darkening anchored in real contact crevices
-    // (tire-to-dirt, under-chassis, hay-bale base) without haloing fence posts or distant silhouettes!
-    const float world_rad = 0.78;
+    // Tight world-space AO radius (0.92m) anchors tires & undercarriages onto dirt & infield grass
+    // while strict max_thick (0.65m) prevents haloing around fence posts or distant silhouettes!
+    const float world_rad = 0.92;
     const float max_thick = 0.65;
-    const float px_rad = clamp((world_rad * 0.80 / max(z_center, 0.5)) / max(sun.surface.y, 1e-5), 3.0, 22.0);
+    const float px_rad = clamp((world_rad * 0.85 / max(z_center, 0.5)) / max(sun.surface.y, 1e-5), 3.0, 24.0);
     const float inv_rad = 1.0 / world_rad;
     float occ_sum = 0.0;
     float3 bent_acc = N_world * 0.60;
@@ -763,7 +766,7 @@ void compute_horizon_gtao_bent(int2 px, float3 rel_w, float3 N_world, float z_ce
         bent_acc += tang * 0.36;
     }
     const float dist_fade = 1.0 - smoothstep(34.0, 52.0, z_center);
-    out_occ = saturate((occ_sum / 4.0) * 1.55) * dist_fade;
+    out_occ = saturate((occ_sum / 4.0) * 1.95) * dist_fade;
     const float blen = length(bent_acc);
     out_bent = (blen > 1e-4) ? normalize(lerp(N_world, bent_acc / blen, dist_fade)) : N_world;
 }
@@ -1007,13 +1010,9 @@ float3 eval_procedural_night_sky(float3 V_dir) {
 
 float4 non_gbuf_hdr_passthrough(float3 albedo_srgb, float daylight, bool hdr_out) {
     if (!hdr_out) return float4(albedo_srgb, 1.0);
-    float3 lin = srgb_to_linear(albedo_srgb);
-    // Genuine night emissive fixtures/stadium bulbs/bridge lamps (never daytime clouds or diffuse white!):
-    if (daylight < 0.5) {
-        const float peak = max(albedo_srgb.r, max(albedo_srgb.g, albedo_srgb.b));
-        const float em = smoothstep(0.74, 0.96, peak);
-        lin *= (1.0 + em * 3.8);
-    }
+    // Clean linear passthrough for sky backdrops, water, glass & distant city cards (NO fake 4.8x glow boost
+    // that turned Anoka skyline cards into bright floating rectangles!).
+    const float3 lin = srgb_to_linear(albedo_srgb) * (daylight > 0.5 ? 1.0 : 0.78);
     return float4(lin, 1.0);
 }
 
@@ -1270,8 +1269,25 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
         return float4(metallic, metallic, metallic, 1.0);
     }
 
+    // Explicit Stadium Light-Bank Emissive Fixture (w_tag == -3.0 from ct.tex_emissive_lamp):
+    // Drives true HDR emissive (> 12.0 linear) at night so stadium light banks bloom cleanly through Karis + AgX
+    // instead of rendering as dark silhouettes!
+    if (gb_n.w < -2.5) {
+        if (!hdr_out) return float4(albedo_srgb, 1.0);
+        const float3 lin_em = srgb_to_linear(albedo_srgb);
+        if (day_flag < 0.5) {
+            const float peak = max(albedo_srgb.r, max(albedo_srgb.g, albedo_srgb.b));
+            const float3 warm_bulb = float3(1.12, 1.00, 0.82);
+            // Keep dark metal brackets dark while blazing bulb faces > 12.0 linear HDR for clean Karis + AgX bloom!
+            const float bulb_mask = smoothstep(0.18, 0.55, peak);
+            const float3 em_rad = lerp(lin_em * 1.2, max(lin_em, warm_bulb * 0.90) * 14.5, bulb_mask);
+            return float4(em_rad, 1.0);
+        }
+        return float4(lin_em, 1.0);
+    }
+
     // ------------------------------------------------------------------------
-    // LAYER 1: SINGLE sRGB -> LINEAR + BAKED TRACK SHADOW UNBAKING (GAP 4 & 11)
+    // LAYER 1: SINGLE sRGB -> LINEAR + ENERGY-CONSERVING TRACK UNBAKING
     // ------------------------------------------------------------------------
     float3 albedo = srgb_to_linear(albedo_srgb);
     const float daylight   = gi_comp.cam_pos_day.w;
@@ -1281,38 +1297,44 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
     float baked_macro_ao = 1.0;
     if (is_prelit_surf) {
         const float vlum = clamp(gb_n.w, 0.28, 1.35);
-        // Day tracks: lift ~78% of PS2 baked track darkness so new crisp real-time shadows NEVER double-darken.
-        // Night tracks: preserve authored outer-hillside darkness so berms outside stadium pools stay deeply dark!
-        const float unbake_exp = (daylight > 0.5) ? -1.68 : -0.55;
-        const float unbake_max = (daylight > 0.5) ?  3.10 :  1.32;
+        // Energy-conserving unbake: prevents >2x milky beige washout on sunlit dirt/concrete (cap <= 0.72 linear!)
+        const float unbake_exp = (daylight > 0.5) ? -0.72 : -0.45;
+        const float unbake_max = (daylight > 0.5) ?  1.55 :  1.22;
         const float unbake = pow(max(vlum, 0.28), unbake_exp);
-        albedo = min(albedo * clamp(unbake, 0.82, unbake_max), float3(1.12, 1.12, 1.12));
-        baked_macro_ao = lerp(daylight > 0.5 ? 0.82 : 0.62, 1.0, smoothstep(0.28, 0.90, vlum));
+        albedo = min(albedo * clamp(unbake, 0.85, unbake_max), float3(0.72, 0.72, 0.72));
+        baked_macro_ao = lerp(daylight > 0.5 ? 0.84 : 0.68, 1.0, smoothstep(0.28, 0.90, vlum));
     }
 
     const float3 diffuse_col = albedo * (1.0 - metallic);
     const float3 F0 = lerp(float3(0.04, 0.04, 0.04), max(albedo, float3(0.04, 0.04, 0.04)), metallic);
 
     // ------------------------------------------------------------------------
-    // LAYER 3: INDIRECT GI (BENT-NORMAL SKY/DIRT IBL + TOP-DOWN ROOF SKY OCCLUSION + SSGI)
+    // LAYER 3: INDIRECT GI (SPLIT INDOOR DIFFUSE BOUNCE vs HARD-GATED SPECULAR IBL!)
     // ------------------------------------------------------------------------
     const float3 L_sun = normalize(gi_comp.sun_dir_int.xyz);
-    const float sky_vis = sample_roof_sky_visibility(world_pos); // GAP 2: ~0.14 under roofs, 1.0 open sky!
+    const float sky_vis = sample_roof_sky_visibility(world_pos); // ~0.14 under Welch roof, 1.0 open sky
+    // Split gating (Welch Bridge fix):
+    //   - spec_sky_vis = HARD 0.0 indoors (zero fake sky reflections under roofs!)
+    //   - diffuse IBL floors at ~0.24 warm ground-bounce indoors so rafters & car #296 stay cleanly readable!
+    const float spec_sky_vis = smoothstep(0.24, 0.72, sky_vis);
+    const float indoor_t = saturate((1.0 - sky_vis) / 0.86);
 
     const float3 sky_zen = gi_comp.sky_top_amb.rgb * sky_vis;
-    const float3 sky_hor = gi_comp.sky_hor_fog.rgb * lerp(0.45, 1.0, sky_vis);
-    const float3 grd_col = gi_comp.ground_meta.rgb * lerp(0.76, 1.0, sky_vis);
+    const float3 sky_hor = gi_comp.sky_hor_fog.rgb * lerp(0.35, 1.0, sky_vis);
+    const float3 grd_col = gi_comp.ground_meta.rgb * lerp(0.86, 1.0, sky_vis);
+    // Warm indoor ground-bounce floor (~0.24 effective diffuse indoors after sky_top_amb.w) so covered
+    // wooden bridges (Welch) & cars inside stay warmly readable while spec_sky_vis stays HARD 0.0!
+    const float3 warm_indoor_bounce = lerp(grd_col, float3(0.46, 0.38, 0.28), 0.55) * (daylight > 0.5 ? 2.55 : 0.42);
 
     // GAP 10 + Phase 1: Evaluate True World-Space HDRI SH9 Diffuse Irradiance with Bent Normal N_bent!
-    // (Falls back cleanly to analytical hemisphere only if no .hibl pack is present.)
+    // (sh9 already incorporates Lambertian A_l / pi normalization in tools/hdri_prefilter.cpp.)
     float3 sky_ibl_diff;
     if (hdri_active) {
         const float3 nb_rot = hdri_rotate_y(N_bent, gi_comp.hdri_meta.x);
-        const float3 sh_diff = eval_hdri_sh9(nb_rot) * (daylight > 0.5 ? 0.58 : 1.08);
+        const float3 sh_diff = eval_hdri_sh9(nb_rot) * (daylight > 0.5 ? 0.44 : 1.05);
         const float down_b = saturate(-N_bent.y);
-        const float sv_floor = (daylight > 0.5) ? 0.18 : 0.24;
-        // Preserve warm track-dirt bounce on downward-facing undercarriages + strict sky_vis roof gate indoors!
-        sky_ibl_diff = lerp(sh_diff * lerp(sv_floor, 1.0, sky_vis), grd_col, down_b * 0.65);
+        const float3 gated_sky = sh_diff * sky_vis + warm_indoor_bounce * (0.50 * indoor_t);
+        sky_ibl_diff = lerp(gated_sky, grd_col + warm_indoor_bounce * (0.36 * indoor_t), down_b * 0.58);
     } else {
         const float up_w   = saturate(N_bent.y);
         const float down_w = saturate(-N_bent.y);
@@ -1322,16 +1344,16 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
             ? lerp(sky_hor * float3(0.84, 0.94, 1.15),
                    sky_hor * float3(1.12, 1.03, 0.90), sun_side * (1.0 - overcast_t * 0.7))
             : sky_hor;
-        sky_ibl_diff = sky_zen * up_w + hor_dir * hor_w + grd_col * down_w;
+        sky_ibl_diff = (sky_zen * up_w + hor_dir * hor_w + grd_col * down_w) + warm_indoor_bounce * (0.48 * indoor_t);
     }
 
     // LAYER 4: INDIRECT SHADOWING (BILATERAL MULTI-BOUNCE GTAO * MICRO-AO — INDIRECT BUCKET ONLY!)
-    const float ao_str = (daylight > 0.5) ? 0.85 : 0.90;
+    const float ao_str = (daylight > 0.5) ? 0.86 : 0.93;
     const float ao_vis = saturate(1.0 - gtao_occ * ao_str) * baked_macro_ao * micro_ao;
     const float3 mb_ao = multi_bounce_ao(ao_vis, saturate(albedo));
 
     // Combine Sky/Ground IBL + Bilateral-Denoised Single-Bounce Colored SSGI (GAP 3)
-    const float3 indirect_irrad = sky_ibl_diff * gi_comp.sky_top_amb.w + ssgi_lin * 0.68;
+    const float3 indirect_irrad = sky_ibl_diff * gi_comp.sky_top_amb.w + ssgi_lin * 0.46;
     const float3 indirect_diff  = diffuse_col * indirect_irrad * mb_ao;
 
     // LAYER 2A + PHASE 1: WORLD-SPACE PREFILTERED FP16 HDRI SPECULAR IBL + FDEZ-AGUERA MULTI-SCATTER!
@@ -1344,23 +1366,22 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
     const float3 N_refl = normalize(lerp(N, N_bent, lerp(0.35, 0.85, roughness)));
     const float3 R_ibl = reflect(-V, N_refl);
     const float3 env_spec = hdri_active
-        ? (sample_hdri_specular(R_ibl, roughness) * (daylight > 0.5 ? 0.82 : 1.35) * lerp(0.14, 1.0, sky_vis))
+        ? (sample_hdri_specular(R_ibl, roughness) * (daylight > 0.5 ? 0.78 : 1.35) * spec_sky_vis)
         : sample_pbr_env_ibl(R_ibl, roughness, sky_zen, sky_hor, grd_col,
-                             L_sun, gi_comp.sun_col_exp.rgb, daylight, overcast_t, sky_vis);
+                             L_sun, gi_comp.sun_col_exp.rgb, daylight, overcast_t, spec_sky_vis);
 
-    // Lagarde Specular Occlusion * Roof Sky Visibility (zero bright sky leaks in wheel wells or Welch roof!)
-    const float spec_occ = compute_specular_occlusion(NoV, ao_vis, roughness) * lerp(0.14, 1.0, sky_vis);
-    // Keep very rough matte dirt/hay/rubber strictly matte (no oily night plastic sheen!)
-    const float rough_ibl_atten = lerp(1.0, (daylight > 0.5 ? 0.42 : 0.22), smoothstep(0.72, 0.92, roughness));
+    // Hard-gated Specular Occlusion * spec_sky_vis (STRICTLY 0.0 fake sky reflections under Welch Bridge!)
+    const float spec_occ = compute_specular_occlusion(NoV, ao_vis, roughness) * spec_sky_vis;
+    const float rough_ibl_atten = lerp(1.0, (daylight > 0.5 ? 0.38 : 0.22), smoothstep(0.72, 0.92, roughness));
     float3 indirect_spec = env_spec * spec_brdf_ibl * spec_occ * gi_comp.sky_top_amb.w * rough_ibl_atten;
 
     if (clearcoat > 0.01) {
         const float coat_f = (0.04 + 0.96 * pow(1.0 - NoV, 5.0)) * clearcoat;
-        const float coat_so = compute_specular_occlusion(NoV, ao_vis, coat_rough) * sky_vis;
+        const float coat_so = compute_specular_occlusion(NoV, ao_vis, coat_rough) * spec_sky_vis;
         const float3 env_coat = hdri_active
-            ? (sample_hdri_specular(reflect(-V, N), coat_rough) * (daylight > 0.5 ? 0.88 : 1.35) * sky_vis)
+            ? (sample_hdri_specular(reflect(-V, N), coat_rough) * (daylight > 0.5 ? 0.85 : 1.35) * spec_sky_vis)
             : sample_pbr_env_ibl(reflect(-V, N), coat_rough, sky_zen, sky_hor, grd_col,
-                                 L_sun, gi_comp.sun_col_exp.rgb, daylight, overcast_t, sky_vis);
+                                 L_sun, gi_comp.sun_col_exp.rgb, daylight, overcast_t, spec_sky_vis);
         indirect_spec = indirect_spec * (1.0 - coat_f) + env_coat * coat_f * coat_so * gi_comp.sky_top_amb.w * 0.85;
     }
 
@@ -1394,13 +1415,18 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
             const float ndl_tw = saturate(dot(N, L_tw));
             if (ndl_tw <= 0.0) continue;
 
-            const float r_norm = dist / max(tw.pos_r.w, 16.0);
-            const float inv_sq = 1.0 / (1.0 + r_norm * r_norm * 2.55);
-            const float cone = smoothstep(0.15, 0.48, L_pt.y);
-            const float pool_atten = inv_sq * (0.06 + 0.94 * cone);
+            // Soft distance floor prevents outer concrete walls right below a tower from blowing out pure white,
+            // while smooth cone & inverse-square falloff creates natural sweeping pools across oval & infield!
+            const float d_soft = sqrt(d2 + 14.0 * 14.0);
+            const float r_norm = d_soft / max(tw.pos_r.w, 24.0);
+            const float inv_sq = 1.0 / (1.0 + r_norm * r_norm * 1.85);
+            const float cone = smoothstep(0.06, 0.42, L_pt.y);
+            const float pool_atten = inv_sq * (0.04 + 0.96 * cone);
 
-            const float vis_tw = 1.0 - saturate(max(occ_arr[ti], contact_occ * 0.60) * shadow_str);
-            const float3 tw_rad = tw.col_i.rgb * tw.col_i.w * pool_atten * ndl_tw * vis_tw;
+            const float vis_tw = 1.0 - saturate(max(occ_arr[ti], contact_occ * 0.82) * shadow_str);
+            // Soft wall compression prevents near-vertical sponsor walls directly under poles from clipping white!
+            const float wall_soft = lerp(0.72, 1.0, smoothstep(0.20, 0.65, abs(N.y)));
+            const float3 tw_rad = tw.col_i.rgb * tw.col_i.w * pool_atten * ndl_tw * vis_tw * wall_soft;
 
             float3 ld, ls;
             eval_filament_direct(N, V, L_tw, NoV, ndl_tw, diffuse_col, F0, alpha, coat_alpha,
@@ -1738,9 +1764,9 @@ float4 ps_hdr_tonemap(float4 position : SV_Position) : SV_Target0 {
     }
 
     const float daylight = tm_ubo.cam_pos_day.w;
-    const float bloom_str = (daylight > 0.5) ? 0.055 : 0.120;
-    const float exposure  = (daylight > 0.5) ? 1.24  : 1.18;
-    const float3 hdr_col = max((hdr_s.rgb + bloom * bloom_str) * exposure, 0.0);
+    const float bloom_str = (daylight > 0.5) ? 0.055 : 0.135;
+    // Per-track physical Exposure EV lives strictly in gi_comp.sun_col_exp.w (neutral 1.0 here — no double-scaling!)
+    const float3 hdr_col = max(hdr_s.rgb + bloom * bloom_str, 0.0);
     const float3 tonemapped_lin = agx_filmic_tonemap_linear(hdr_col);
     return float4(linear_to_srgb(tonemapped_lin), 1.0);
 }

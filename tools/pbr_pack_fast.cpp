@@ -308,10 +308,62 @@ void build_toksvig_mips(uint32_t w, uint32_t h, const std::vector<uint8_t> &nrm0
     }
 }
 
+// Spread opaque (a > 0) neighbor RGB into alpha == 0 pixels without modifying alpha.
+// Eliminates PS2 CLUT magenta chroma-key bleeding into mips & BC7 4x4 blocks.
+void dilate_zero_alpha_rgb(std::vector<uint8_t> &rgba, uint32_t w, uint32_t h, int passes = 8) {
+    if (!w || !h || rgba.size() < size_t(w) * size_t(h) * 4u) return;
+    const size_t n = size_t(w) * size_t(h);
+    std::vector<uint8_t> valid(n, 0);
+    size_t missing = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (rgba[i * 4u + 3u] > 0) valid[i] = 1;
+        else ++missing;
+    }
+    if (missing == 0 || missing == n) return;
+    static constexpr int kDx[8] = {-1, 0, 1, -1, 1, -1, 0, 1};
+    static constexpr int kDy[8] = {-1, -1, -1, 0, 0, 1, 1, 1};
+    std::vector<uint8_t> src_rgba;
+    std::vector<uint8_t> src_valid;
+    for (int pass = 0; pass < passes && missing > 0; ++pass) {
+        src_rgba = rgba;
+        src_valid = valid;
+        size_t filled = 0;
+        for (uint32_t y = 0; y < h; ++y) {
+            for (uint32_t x = 0; x < w; ++x) {
+                const size_t idx = size_t(y) * w + x;
+                if (src_valid[idx]) continue;
+                uint32_t sr = 0, sg = 0, sb = 0, cnt = 0;
+                for (int k = 0; k < 8; ++k) {
+                    const int nx = int(x) + kDx[k];
+                    const int ny = int(y) + kDy[k];
+                    if (nx < 0 || nx >= int(w) || ny < 0 || ny >= int(h)) continue;
+                    const size_t ni = size_t(ny) * w + size_t(nx);
+                    if (!src_valid[ni]) continue;
+                    sr += src_rgba[ni * 4u + 0u];
+                    sg += src_rgba[ni * 4u + 1u];
+                    sb += src_rgba[ni * 4u + 2u];
+                    ++cnt;
+                }
+                if (cnt > 0) {
+                    rgba[idx * 4u + 0u] = uint8_t((sr + cnt / 2u) / cnt);
+                    rgba[idx * 4u + 1u] = uint8_t((sg + cnt / 2u) / cnt);
+                    rgba[idx * 4u + 2u] = uint8_t((sb + cnt / 2u) / cnt);
+                    valid[idx] = 1;
+                    ++filled;
+                }
+            }
+        }
+        if (filled == 0) break;
+        missing -= filled;
+    }
+}
+
 void build_rgba_mips(uint32_t w, uint32_t h, const std::vector<uint8_t> &rgba0,
-                     std::vector<std::vector<uint8_t>> &mips) {
+                     std::vector<std::vector<uint8_t>> &mips, bool alpha_weighted = true) {
     mips.clear();
-    mips.push_back(rgba0);
+    std::vector<uint8_t> base = rgba0;
+    if (alpha_weighted) dilate_zero_alpha_rgb(base, w, h, 8);
+    mips.push_back(std::move(base));
     uint32_t cw = w, ch = h;
     while (cw > 1 || ch > 1) {
         const uint32_t nw = std::max(1u, cw / 2);
@@ -327,12 +379,37 @@ void build_rgba_mips(uint32_t w, uint32_t h, const std::vector<uint8_t> &rgba0,
                     (size_t(y1) * cw + x0) * 4, (size_t(y1) * cw + x1) * 4
                 };
                 const size_t d = (size_t(y) * nw + x) * 4;
-                for (int c = 0; c < 4; ++c) {
-                    const uint32_t s = cur[offs[0] + c] + cur[offs[1] + c] + cur[offs[2] + c] + cur[offs[3] + c] + 2u;
-                    nxt[d + c] = uint8_t(s >> 2u);
+                if (alpha_weighted) {
+                    uint32_t sa = 0, wr = 0, wg = 0, wb = 0, ur = 0, ug = 0, ub = 0;
+                    for (size_t o : offs) {
+                        const uint32_t a = cur[o + 3];
+                        sa += a;
+                        wr += cur[o + 0] * a;
+                        wg += cur[o + 1] * a;
+                        wb += cur[o + 2] * a;
+                        ur += cur[o + 0];
+                        ug += cur[o + 1];
+                        ub += cur[o + 2];
+                    }
+                    if (sa > 0) {
+                        nxt[d + 0] = uint8_t((wr + sa / 2u) / sa);
+                        nxt[d + 1] = uint8_t((wg + sa / 2u) / sa);
+                        nxt[d + 2] = uint8_t((wb + sa / 2u) / sa);
+                    } else {
+                        nxt[d + 0] = uint8_t((ur + 2u) >> 2u);
+                        nxt[d + 1] = uint8_t((ug + 2u) >> 2u);
+                        nxt[d + 2] = uint8_t((ub + 2u) >> 2u);
+                    }
+                    nxt[d + 3] = uint8_t((sa + 2u) >> 2u);
+                } else {
+                    for (int c = 0; c < 4; ++c) {
+                        const uint32_t s = cur[offs[0] + c] + cur[offs[1] + c] + cur[offs[2] + c] + cur[offs[3] + c] + 2u;
+                        nxt[d + c] = uint8_t(s >> 2u);
+                    }
                 }
             }
         }
+        if (alpha_weighted) dilate_zero_alpha_rgb(nxt, nw, nh, 8);
         mips.push_back(std::move(nxt));
         cw = nw; ch = nh;
     }
@@ -500,7 +577,7 @@ int main(int argc, char **argv) {
             }
         }
         std::vector<std::vector<uint8_t>> mips;
-        build_rgba_mips(w, h, packed, mips);
+        build_rgba_mips(w, h, packed, mips, /*alpha_weighted=*/false);
         return write_htx_bc7(argv[7], w, h, mips, false) ? 0 : 4;
     }
 
@@ -526,7 +603,7 @@ int main(int argc, char **argv) {
             packed[i*4 + 3] = u8(clampf(0.84f + 0.16f * hp[i], 0.80f, 1.0f) * 255.0f);
         }
         std::vector<std::vector<uint8_t>> mips;
-        build_rgba_mips(w, h, packed, mips);
+        build_rgba_mips(w, h, packed, mips, /*alpha_weighted=*/false);
         return write_htx(argv[5], w, h, mips) ? 0 : 4;
     }
 
@@ -559,6 +636,7 @@ int main(int argc, char **argv) {
     const size_t N = size_t(w) * h;
     std::vector<uint8_t> retail, nb, cc0_nrm, cc0_rough, cc0_ao, cc0_rust;
     if (!read_raw(retail_path, retail, N * 4)) return 3;
+    dilate_zero_alpha_rgb(retail, w, h, 8);
     const bool have_nb = read_raw_opt(nb_path, nb, N * 4);
     const bool have_cc0_nrm = read_raw_opt(cc0_nrm_path, cc0_nrm, N * 4);
     const bool have_cc0_rough = read_raw_opt(cc0_rough_path, cc0_rough, N);
@@ -787,13 +865,69 @@ int main(int argc, char **argv) {
         // High-res delighted + color-matched Albedo for seamless tiling surfaces!
         if (need_alb && std::strcmp(out_alb, "-") != 0) {
             alb.resize(N * 4);
-            if (have_nb && tile && !is_decal && (cls == "dirt" || cls == "grass" || cls == "hay" || cls == "concrete" || cls == "asphalt" || cls == "wood" || cls == "rubber")) {
-                double r_ret = 0, g_ret = 0, b_ret = 0, r_nb = 0, g_nb = 0, b_nb = 0;
+            if (cls == "rubber" && !is_wheel_hub && !is_decal) {
+                // Neutralize pinkish-mauve retail barrier tires (e.g. Woodly tread3.tex 128,99,99)
+                // into weathered carbon-black vulcanized rubber (32..66 sRGB + subtle warm ochre groove dust).
+                double lum_sum = 0.0, lum_sq = 0.0;
+                size_t lum_cnt = 0;
                 for (size_t i = 0; i < N; ++i) {
-                    r_ret += retail[i*4]; g_ret += retail[i*4+1]; b_ret += retail[i*4+2];
+                    if (retail[i * 4 + 3] > 16) {
+                        const double l = srgb_lum(retail[i * 4], retail[i * 4 + 1], retail[i * 4 + 2]);
+                        lum_sum += l;
+                        lum_sq += l * l;
+                        ++lum_cnt;
+                    }
+                }
+                const float lum_mean = lum_cnt ? float(lum_sum / lum_cnt) : 96.0f;
+                const float lum_var = lum_cnt ? std::max(0.0f, float(lum_sq / lum_cnt - double(lum_mean) * lum_mean)) : 400.0f;
+                const float lum_sd = std::max(std::sqrt(lum_var), 12.0f);
+                const float lum_min_r = std::max(0.0f, lum_mean - 1.6f * lum_sd);
+                const float lum_span = std::max(3.2f * lum_sd, 24.0f);
+                for (size_t i = 0; i < N; ++i) {
+                    const size_t o = i * 4;
+                    const float rl = srgb_lum(retail[o], retail[o + 1], retail[o + 2]);
+                    float tread = clampf((rl - lum_min_r) / lum_span, 0.0f, 1.0f);
+                    if (have_nb) {
+                        const float nb_rel = nb_lum[i] / std::max(nb_low[i], 0.15f);
+                        const float micro = clampf(0.78f + 0.22f * nb_rel, 0.74f, 1.24f);
+                        tread = clampf(tread * micro, 0.0f, 1.0f);
+                    }
+                    // Carbon-black vulcanized rubber base [32..64] + subtle warm ochre dust in tread grooves
+                    const float base_v = 32.0f + 32.0f * tread;
+                    const float groove = 1.0f - tread;
+                    const float ao_recess = have_cc0_ao ? (1.0f - cc0_ao[i] / 255.0f) : 0.0f;
+                    const float dust = clampf(groove * 0.22f + ao_recess * 0.12f, 0.0f, 0.30f);
+                    float nr = base_v * (1.0f - dust) + 74.0f * dust;
+                    float ng = base_v * (1.0f - dust) + 60.0f * dust;
+                    float nb_c = base_v * (1.0f - dust) + 44.0f * dust;
+                    const float out_lum = 0.2126f * nr + 0.7152f * ng + 0.0722f * nb_c;
+                    if (out_lum < 32.0f && out_lum > 1e-3f) {
+                        const float sc = 32.0f / out_lum;
+                        nr *= sc; ng *= sc; nb_c *= sc;
+                    } else if (out_lum > 66.0f) {
+                        const float sc = 66.0f / out_lum;
+                        nr *= sc; ng *= sc; nb_c *= sc;
+                    }
+                    alb[o]     = u8(nr);
+                    alb[o + 1] = u8(ng);
+                    alb[o + 2] = u8(nb_c);
+                    alb[o + 3] = retail[o + 3];
+                }
+            } else if (have_nb && tile && !is_decal && (cls == "dirt" || cls == "grass" || cls == "hay" || cls == "concrete" || cls == "asphalt" || cls == "wood" || cls == "rubber")) {
+                double r_ret = 0, g_ret = 0, b_ret = 0, r_nb = 0, g_nb = 0, b_nb = 0;
+                size_t ret_cnt = 0;
+                for (size_t i = 0; i < N; ++i) {
+                    if (retail[i*4 + 3] > 16) {
+                        r_ret += retail[i*4]; g_ret += retail[i*4+1]; b_ret += retail[i*4+2];
+                        ++ret_cnt;
+                    }
                     r_nb  += nb[i*4];     g_nb  += nb[i*4+1];     b_nb  += nb[i*4+2];
                 }
-                r_ret /= N; g_ret /= N; b_ret /= N;
+                if (ret_cnt > 0) {
+                    r_ret /= ret_cnt; g_ret /= ret_cnt; b_ret /= ret_cnt;
+                } else {
+                    r_ret = g_ret = b_ret = 128.0;
+                }
                 r_nb = std::max(r_nb / N, 1.0); g_nb = std::max(g_nb / N, 1.0); b_nb = std::max(b_nb / N, 1.0);
                 for (size_t i = 0; i < N; ++i) {
                     const size_t o = i * 4;
@@ -862,8 +996,9 @@ int main(int argc, char **argv) {
     }
     if (!write_htx_bc7(out_orm, w, h, orm_mips, false)) return 7;
     if (!alb.empty() && std::strcmp(out_alb, "-") != 0) {
+        dilate_zero_alpha_rgb(alb, w, h, 8);
         std::vector<std::vector<uint8_t>> alb_mips;
-        build_rgba_mips(w, h, alb, alb_mips);
+        build_rgba_mips(w, h, alb, alb_mips, /*alpha_weighted=*/true);
         if (!write_htx_bc7(out_alb, w, h, alb_mips, true)) return 8;
     }
     return 0;

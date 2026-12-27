@@ -240,22 +240,24 @@ int find_eve(const std::string &track) {
     const size_t slash = t.find_last_of("/\\");
     if (slash != std::string::npos) t = t.substr(slash + 1);
     if (t.size() > 4 && ieq(t.substr(t.size() - 4), ".trk")) t = t.substr(0, t.size() - 4);
-    static const struct { const char *alias; const char *canonical; } kTrackAliases[] = {
-        {"afton", "Woodly"}, {"woodly", "Woodly"},
-        {"emptyt_1", "EmptyTrack"}, {"emptytrack", "EmptyTrack"},
-        {"homeba_1", "HomeBase"}, {"homebase", "HomeBase"},
-        {"spring_1", "Springfield"}, {"springfield", "Springfield"},
-        {"dennis_1", "Dennison"}, {"dennison", "Dennison"},
-        {"hastin_1", "Hastings"}, {"hastings", "Hastings"},
-        {"mankat_1", "Mankato"}, {"mankato", "Mankato"},
-        {"bemidj_1", "Bemidji"}, {"bemidji", "Bemidji"},
+    static const struct { const char *alias; const char *canonical; const char *alt; } kTrackAliases[] = {
+        {"afton", "Woodly", "Afton"}, {"woodly", "Woodly", "Afton"},
+        {"emptyt_1", "EmptyTrack", "EmptyTrack"}, {"emptytrack", "EmptyTrack", "EmptyTrack"},
+        {"homeba_1", "HomeBase", "Home"}, {"homebase", "HomeBase", "Home"}, {"home", "HomeBase", "Home"},
+        {"spring_1", "Ashland", "Springfield"}, {"springfield", "Ashland", "Springfield"}, {"ashland", "Ashland", "Springfield"},
+        {"dennis_1", "Dennison", "Dennison"}, {"dennison", "Dennison", "Dennison"},
+        {"hastin_1", "Hastings", "Hastings"}, {"hastings", "Hastings", "Hastings"},
+        {"mankat_1", "Mankato", "Mankato"}, {"mankato", "Mankato", "Mankato"},
+        {"bemidj_1", "Hampton", "Bemidji"}, {"bemidji", "Hampton", "Bemidji"}, {"hampton", "Hampton", "Bemidji"},
     };
     std::string canonical = t;
+    std::string alt;
     for (const auto &a : kTrackAliases) {
-        if (ieq(t, a.alias)) { canonical = a.canonical; break; }
+        if (ieq(t, a.alias)) { canonical = a.canonical; alt = a.alt; break; }
     }
     const uint32_t n = ee_r32(kEveCount);
-    for (const std::string & query : {canonical, t}) {
+    for (const std::string & query : {canonical, alt, t}) {
+        if (query.empty()) continue;
         for (int pass = 0; pass < 2; ++pass)
             for (uint32_t i = 0; i < n && i < 64; ++i) {
                 const uint32_t e = kEves + i * kEveStride;

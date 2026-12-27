@@ -36,7 +36,7 @@ AUTO_NAME_RULES = [
     (r"trkdust|trksmoke|^dust\d*$|^smoke$|haydust", "vfx_smoke", 0.0, 0.9, False),
     (r"skid|tiremark|trkbsm|shad|shd|-sh\d?\.|^sh-|glare", "fake_shadow", 0.0, 1.0, False),
     (r"taxilite|^lite$|lamp|neon|flare|glow|siren", "emissive_light", 0.0, 0.5, True),
-    (r"h2o|water|river|lake|pond|trkflow", "water", 0.0, 0.1, False),
+    (r"h2o(?!-)|water(?!(?:b|tow))|(?<![a-z])(?:river|lake|pond)|trkflow", "water", 0.0, 0.1, False),
     (r"tire|tyre|tread|rubber|^rub|pline2|t-lines|^cable|h-pline", "rubber", 0.0, 0.8, False),
     (r"glass|win-|window|windsh", "glass", 0.0, 0.15, False),
     (r"tree|trew|bush|brush|ivy|weed|reed|leaf|foli|plant", "foliage_cutout", 0.0, 0.85, False),
@@ -206,7 +206,7 @@ def main():
         return infos[key]
 
     keys = defaultdict(set)
-    bound_ik_wh = set()
+    bound_keys = set()
     weathered_hunter_keys = set()
     by_name = defaultdict(list)
     for m in texs:
@@ -224,7 +224,7 @@ def main():
         if rid and "indexKey" in info:
             k = (info["indexKey"], info["paletteKey"], info["width"], info["height"])
             keys[rid].add(k)
-            bound_ik_wh.add((info["indexKey"], info["width"], info["height"]))
+            bound_keys.add(k)
         infos[(m["path"], m["offset"])] = (info, None)  # drop the pixels
 
     for t in census:
@@ -241,7 +241,7 @@ def main():
                     if "indexKey" in info and info["width"] == t["w"] and info["height"] == t["h"]:
                         k = (info["indexKey"], info["paletteKey"], info["width"], info["height"])
                         keys[t["id"]].add(k)
-                        bound_ik_wh.add((info["indexKey"], info["width"], info["height"]))
+                        bound_keys.add(k)
 
     # Pass 3 & 4: bind .tm0 high-res counterparts & remaining indexed disc TEX members
     tm0_bound = 0
@@ -252,17 +252,16 @@ def main():
         info = info_of(m)[0]
         if "indexKey" not in info:
             continue
-        ik_wh = (info["indexKey"], info["width"], info["height"])
-        if ik_wh in bound_ik_wh:
+        k = (info["indexKey"], info["paletteKey"], info["width"], info["height"])
+        if k in bound_keys:
             continue
         arch_base = os.path.basename(m["archive"])
         arch_stem = arch_base.lower().split(".")[0]
         st = stem_of(m["name"])
         rid = by_owner_stem.get((arch_stem, st)) or by_global_stem.get(st)
-        k = (info["indexKey"], info["paletteKey"], info["width"], info["height"])
         if rid:
             keys[rid].add(k)
-            bound_ik_wh.add(ik_wh)
+            bound_keys.add(k)
             tm0_bound += 1
         else:
             surf, met, rough, em, alpha = classify_unmatched(arch_base, m["name"])
@@ -279,7 +278,7 @@ def main():
                 "needs_human": False,
             }
             auto_keys[aid].add(k)
-            bound_ik_wh.add(ik_wh)
+            bound_keys.add(k)
             if surf.startswith("vfx_"):
                 vfx_counts[surf] += 1
 

@@ -266,11 +266,14 @@ extern "C" void f_00382228() {
 }
 
 // Live PS2 Demo Derby upper-right radar square wrapper (f_0013EEF0):
-// Hides the oversized dark translucent upper-right radar box covering the sky/bridge on Anoka
-// unless explicitly opted in via EOD_DERBY_RADAR=1 (keeps SCORE/DAMAGE/MPH/GEAR 100% bit-exact!).
+// Enabled by default for 100% retail HUD parity; set EOD_DERBY_RADAR=0 to hide.
+// Always suppressed in free-camera inspection mode.
 extern "C" void f_0013EEF0() {
     if (battle_driver_is_free_cam()) return;
-    static const bool show_derby_radar = (std::getenv("EOD_DERBY_RADAR") && *std::getenv("EOD_DERBY_RADAR") == '1');
+    static const bool show_derby_radar = [] {
+        const char *value = std::getenv("EOD_DERBY_RADAR");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
     if (!show_derby_radar) return;
     f_0013EEF0_orig();
 }

@@ -309,11 +309,63 @@ struct CookedTexture {
     bool from_shared = false;
 };
 
-// Full mip chain, box filter, each level padded to kSectionAlign.
+// Spread opaque (a > 0) neighbor RGB into alpha == 0 pixels without modifying alpha.
+// Prevents PS2 CLUT chroma-key (e.g. magenta 255,0,255) bleeding across cutout/mud edges.
+void dilate_zero_alpha_rgb(std::vector<uint8_t> &rgba, uint32_t w, uint32_t h, int passes = 8) {
+    if (!w || !h || rgba.size() < size_t(w) * size_t(h) * 4u) return;
+    const size_t n = size_t(w) * size_t(h);
+    std::vector<uint8_t> valid(n, 0);
+    size_t missing = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (rgba[i * 4u + 3u] > 0) valid[i] = 1;
+        else ++missing;
+    }
+    if (missing == 0 || missing == n) return;
+    static constexpr int kDx[8] = {-1, 0, 1, -1, 1, -1, 0, 1};
+    static constexpr int kDy[8] = {-1, -1, -1, 0, 0, 1, 1, 1};
+    std::vector<uint8_t> src_rgba;
+    std::vector<uint8_t> src_valid;
+    for (int pass = 0; pass < passes && missing > 0; ++pass) {
+        src_rgba = rgba;
+        src_valid = valid;
+        size_t filled = 0;
+        for (uint32_t y = 0; y < h; ++y) {
+            for (uint32_t x = 0; x < w; ++x) {
+                const size_t idx = size_t(y) * w + x;
+                if (src_valid[idx]) continue;
+                uint32_t sr = 0, sg = 0, sb = 0, cnt = 0;
+                for (int k = 0; k < 8; ++k) {
+                    const int nx = int(x) + kDx[k];
+                    const int ny = int(y) + kDy[k];
+                    if (nx < 0 || nx >= int(w) || ny < 0 || ny >= int(h)) continue;
+                    const size_t ni = size_t(ny) * w + size_t(nx);
+                    if (!src_valid[ni]) continue;
+                    sr += src_rgba[ni * 4u + 0u];
+                    sg += src_rgba[ni * 4u + 1u];
+                    sb += src_rgba[ni * 4u + 2u];
+                    ++cnt;
+                }
+                if (cnt > 0) {
+                    rgba[idx * 4u + 0u] = uint8_t((sr + cnt / 2u) / cnt);
+                    rgba[idx * 4u + 1u] = uint8_t((sg + cnt / 2u) / cnt);
+                    rgba[idx * 4u + 2u] = uint8_t((sb + cnt / 2u) / cnt);
+                    valid[idx] = 1;
+                    ++filled;
+                }
+            }
+        }
+        if (filled == 0) break;
+        missing -= filled;
+    }
+}
+
+// Full mip chain, alpha-weighted box filter + alpha-0 RGB dilation at every level,
+// each level padded to kSectionAlign.
 void build_mips(CookedTexture &t, std::vector<uint8_t> level) {
     uint32_t w = t.width, h = t.height;
     t.levels = 0;
     for (;;) {
+        dilate_zero_alpha_rgb(level, w, h, 8);
         const size_t at = t.texels.size();
         t.texels.resize(A::align_up(at + level.size()));
         std::memcpy(t.texels.data() + at, level.data(), level.size());
@@ -321,15 +373,38 @@ void build_mips(CookedTexture &t, std::vector<uint8_t> level) {
         if (w == 1 && h == 1) break;
         const uint32_t nw = std::max(1u, w / 2), nh = std::max(1u, h / 2);
         std::vector<uint8_t> next(size_t(nw) * nh * 4);
-        for (uint32_t y = 0; y < nh; ++y)
-            for (uint32_t x = 0; x < nw; ++x)
-                for (int c = 0; c < 4; ++c) {
-                    const uint32_t x0 = std::min(w - 1, x * 2), x1 = std::min(w - 1, x * 2 + 1);
-                    const uint32_t y0 = std::min(h - 1, y * 2), y1 = std::min(h - 1, y * 2 + 1);
-                    const uint32_t s = level[(size_t(y0) * w + x0) * 4 + c] + level[(size_t(y0) * w + x1) * 4 + c] +
-                                       level[(size_t(y1) * w + x0) * 4 + c] + level[(size_t(y1) * w + x1) * 4 + c];
-                    next[(size_t(y) * nw + x) * 4 + c] = uint8_t((s + 2) / 4);
+        for (uint32_t y = 0; y < nh; ++y) {
+            const uint32_t y0 = std::min(h - 1, y * 2), y1 = std::min(h - 1, y * 2 + 1);
+            for (uint32_t x = 0; x < nw; ++x) {
+                const uint32_t x0 = std::min(w - 1, x * 2), x1 = std::min(w - 1, x * 2 + 1);
+                const size_t offs[4] = {
+                    (size_t(y0) * w + x0) * 4, (size_t(y0) * w + x1) * 4,
+                    (size_t(y1) * w + x0) * 4, (size_t(y1) * w + x1) * 4
+                };
+                uint32_t sa = 0, wr = 0, wg = 0, wb = 0, ur = 0, ug = 0, ub = 0;
+                for (size_t o : offs) {
+                    const uint32_t a = level[o + 3];
+                    sa += a;
+                    wr += level[o + 0] * a;
+                    wg += level[o + 1] * a;
+                    wb += level[o + 2] * a;
+                    ur += level[o + 0];
+                    ug += level[o + 1];
+                    ub += level[o + 2];
                 }
+                const size_t d = (size_t(y) * nw + x) * 4;
+                if (sa > 0) {
+                    next[d + 0] = uint8_t((wr + sa / 2u) / sa);
+                    next[d + 1] = uint8_t((wg + sa / 2u) / sa);
+                    next[d + 2] = uint8_t((wb + sa / 2u) / sa);
+                } else {
+                    next[d + 0] = uint8_t((ur + 2u) / 4u);
+                    next[d + 1] = uint8_t((ug + 2u) / 4u);
+                    next[d + 2] = uint8_t((ub + 2u) / 4u);
+                }
+                next[d + 3] = uint8_t((sa + 2u) / 4u);
+            }
+        }
         level.swap(next);
         w = nw;
         h = nh;
@@ -369,6 +444,9 @@ bool cook_texture(const std::string &name, const uint8_t *raw, size_t size, bool
     const std::string low = lower(name);
     bool water = false, decal_name = false;
     for (const char *t : kWaterTokens) water |= has(low, t);
+    // Exclude non-water false positives: HOMEBASE#Driver* ("river"), KENYON water tower ("h2o-*"),
+    // and BEMIDJI water barrels ("waterb*").
+    if (has(low, "driver") || has(low, "h2o-") || has(low, "waterb")) water = false;
     for (const char *t : kDecalTokens) decal_name |= has(low, t);
     if (!track_rules) water = decal_name = false;
     const bool decal_blend = min_a < 120 && avg_a < 170.0 && decal_name;

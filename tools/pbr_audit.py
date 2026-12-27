@@ -225,6 +225,7 @@ PLUME_CONVENTIONS = {
 EXCLUDED_TABLE_SURFACES = {
     "ui", "sky", "backdrop", "emissive_light", "fake_shadow", "fx",
     "vfx_fire", "vfx_smoke", "vfx_spark", "water", "crowd_sprite",
+    "foliage_cutout",
 }
 
 
@@ -277,7 +278,7 @@ def lookup_material(by_exact, by_ik, ident):
     return None
 
 
-def classify_material_bible(tex_name: str, mat_rec, scope: str, rgb_stats: dict):
+def classify_material_bible(tex_name: str, mat_rec, scope: str, rgb_stats: dict, alpha_mode: str = "opaque"):
     """Map material_table.inc surface + filename + RGB stats into strict Material Bible class."""
     low = tex_name.lower()
     table_surf = mat_rec["surface"] if mat_rec else ""
@@ -285,17 +286,23 @@ def classify_material_bible(tex_name: str, mat_rec, scope: str, rgb_stats: dict)
         k in low for k in ("sign", "logo", "billb", "banner", "spons", "flag", "score", "poster")
     )
 
-    # 1. Excluded surfaces (UI, sky, emissive, fake shadows, water, fx)
+    # 1. Excluded surfaces (UI, sky, emissive, fake shadows, water, fx, foliage_cutout, fire cards, placeholders)
     if table_surf in EXCLUDED_TABLE_SURFACES:
         return "excluded_ui_sky_emissive", is_sign_decal, f"material_table:{table_surf}"
     if any(k in low for k in (
         "shad", "-sh", "_sh", "sky", "cloud", "horizon", "ho-", "flare", "glow",
-        "glare", "lensf", "water", "light.tex", "light2.tex", "lt-1", "redlight",
-        "lcone", "lightcone", "beam", "spark", "smoke", "fire", "flame",
-    )):
+        "glare", "lensf", "light.tex", "light2.tex", "lt-1", "redlight",
+        "lcone", "lightcone", "beam", "spark", "smoke", "fire", "flame", "flam",
+        "sween", "clear.tex", "clear.tm0", "empty", "grey.tex", "grey.tm0",
+        "invisible", "ugly_x", "badtex",
+    )) or ("water" in low and "waterb" not in low) or ("h2o" in low and "h2o-" not in low):
         return "excluded_ui_sky_emissive", is_sign_decal, "filename:excluded"
+    if alpha_mode == "cutout" and any(k in low for k in ("tree", "bush", "leaf", "shrub", "foliag")):
+        return "excluded_ui_sky_emissive", is_sign_decal, "filename:foliage_cutout"
 
-    # 2. Car paint & liveries (number-only .tm0 or car body)
+    # 2. Car paint, liveries & painted racing helmets (never matte concrete!)
+    if any(k in low for k in ("helmet", "drvr_hlm", "_hlm")):
+        return "car_paint", True, f"helmet:{table_surf or 'name'}"
     if scope == "car_livery" or table_surf == "car_paint" or re.fullmatch(r"\d+[a-z]?\.tm0", low):
         return "car_paint", True, f"car_livery:{table_surf or 'tm0'}"
 
@@ -303,13 +310,13 @@ def classify_material_bible(tex_name: str, mat_rec, scope: str, rgb_stats: dict)
     if table_surf == "glass" or any(k in low for k in ("glass", "windsh", "window", "cockpit2")):
         return "glass", False, f"glass:{table_surf or 'name'}"
 
-    # 4. Hay bales (check BEFORE grass/dirt!)
+    # 4. Rubber / Tires (check BEFORE hay so w_hay-ti.tex classifies as rubber, not hay!)
+    if table_surf == "rubber" or any(k in low for k in ("tire", "tyre", "tread", "rubber", "ti-1", "w_tire", "hay-ti")):
+        return "rubber", False, f"rubber:{table_surf or 'name'}"
+
+    # 5. Hay bales (check BEFORE grass/dirt!)
     if any(k in low for k in ("bale", "hay", "straw")):
         return "hay", False, f"hay:{table_surf or 'name'}"
-
-    # 5. Rubber / Tires
-    if table_surf == "rubber" or any(k in low for k in ("tire", "tread", "rubber", "ti-1", "w_tire")):
-        return "rubber", False, f"rubber:{table_surf or 'name'}"
 
     # 6. Chrome vs Rust/Bare Metal
     if table_surf == "chrome" or any(k in low for k in ("chrome", "bumper", "exhaust", "rim")):
@@ -340,9 +347,9 @@ def classify_material_bible(tex_name: str, mat_rec, scope: str, rgb_stats: dict)
     ):
         return "dirt", False, f"dirt:{table_surf or 'name'}"
 
-    # 8. Wood / Trees / Foliage
-    if table_surf in ("wood", "bark", "foliage_cutout") or any(
-        k in low for k in ("wood", "barn", "plank", "board", "tree", "leaf", "bush", "shrub", "post", "bridge", "roof", "shingl", "siding")
+    # 8. Wood / Timber (exclude foliage_cutout trees/bushes so planks are never applied to foliage!)
+    if table_surf in ("wood", "bark") or any(
+        k in low for k in ("wood", "barn", "plank", "board", "post", "bridge", "roof", "shingl", "siding")
     ):
         return "wood", is_sign_decal, f"wood:{table_surf or 'name'}"
 
@@ -580,24 +587,31 @@ def audit_track(disc: Path, track_rel: str, track_label: str, by_exact, by_ik):
                 tex_bytes_map[key] = (tname, aid, raw)
 
     entries = []
-    for key, (tname, aid, raw) in sorted(tex_bytes_map.items()):
-        if not raw:
-            continue
+    trk_entries_by_low = {e["name"].lower(): e["name"] for e in track["entries"]}
+    shared_dir_cache = {}
+    seen_assets = set()
+
+    def build_track_entry(tname, aid, raw, uv_key, fallback_mat_rec=None):
+        if not raw or not aid or aid in seen_assets:
+            return None
+        seen_assets.add(aid)
         try:
             w, h, rgba, meta = decode_preview(raw)
         except Exception:
-            continue
+            return None
         ident = None
         try:
             ident = texture_identity(raw)
         except Exception:
             pass
-        mat_rec = lookup_material(by_exact, by_ik, ident)
-        # Preliminary lum stats for chrome vs rust disambiguation
-        _, prelim_delight = analyze_pixels(w, h, rgba, "concrete")
-        bible_cls, is_sign_decal, cls_reason = classify_material_bible(tname, mat_rec, "track", prelim_delight)
+        mat_rec = lookup_material(by_exact, by_ik, ident) or fallback_mat_rec
+        # Preliminary lum/alpha stats for chrome vs rust & foliage_cutout disambiguation
+        prelim_alpha, prelim_delight = analyze_pixels(w, h, rgba, "concrete")
+        bible_cls, is_sign_decal, cls_reason = classify_material_bible(
+            tname, mat_rec, "track", prelim_delight, alpha_mode=prelim_alpha.get("alpha_mode", "opaque")
+        )
         alpha_info, delight_info = analyze_pixels(w, h, rgba, bible_cls)
-        uv_info = finalize_uv_stats(uv_stats.get(key))
+        uv_info = finalize_uv_stats(uv_stats.get(uv_key))
         bible = MATERIAL_BIBLE[bible_cls]
         allow_nrm_alb = bible["allow_normal_from_albedo"] and (not is_sign_decal)
         # Resolution ladder: main track dirt gets 2048, secondary props/hay/tires/barriers 1024, distant/small 512
@@ -607,7 +621,7 @@ def audit_track(disc: Path, track_rel: str, track_label: str, by_exact, by_ik):
         elif bible_cls in ("concrete", "wood", "metal_rust") and uv_info["tri_count"] < 12:
             target_res = 512
 
-        entries.append({
+        return ({
             "source_group": track_label,
             "texture_name": tname,
             "asset_id": aid,
@@ -629,7 +643,52 @@ def audit_track(disc: Path, track_rel: str, track_label: str, by_exact, by_ik):
                 "target_resolution": target_res,
             },
             "bucket3_delighting": delight_info,
-        })
+        }, mat_rec)
+
+    for key, (tname, aid, raw) in sorted(tex_bytes_map.items()):
+        if not raw or not aid:
+            continue
+        res = build_track_entry(tname, aid, raw, key)
+        if not res:
+            continue
+        ent, base_mat_rec = res
+        entries.append(ent)
+        # Unlock high-res .tm0 sibling in the same .TRK (or shared .RES) archive so Detail=Maximum hits BC7!
+        rel_arch, member_name = aid.split("#", 1)
+        stem, ext = os.path.splitext(member_name)
+        if ext.lower() != ".tm0":
+            tm0_low = (stem + ".tm0").lower()
+            if rel_arch == track["rel"] and tm0_low in trk_entries_by_low:
+                tm0_name = trk_entries_by_low[tm0_low]
+                try:
+                    tm0_raw, _ = mb.payload(track["path"], tm0_name, track["entries"], False)
+                except Exception:
+                    tm0_raw = None
+                if tm0_raw:
+                    tm0_res = build_track_entry(
+                        tm0_name, f"{track['rel']}#{tm0_name}", tm0_raw, key, fallback_mat_rec=base_mat_rec
+                    )
+                    if tm0_res:
+                        entries.append(tm0_res[0])
+            elif rel_arch != track["rel"]:
+                arch_path = disc / rel_arch
+                if arch_path.is_file():
+                    if rel_arch not in shared_dir_cache:
+                        s_ents = mb.directory(arch_path)
+                        shared_dir_cache[rel_arch] = (s_ents, {e["name"].lower(): e["name"] for e in s_ents})
+                    s_ents, s_by_low = shared_dir_cache[rel_arch]
+                    if tm0_low in s_by_low:
+                        tm0_name = s_by_low[tm0_low]
+                        try:
+                            tm0_raw, _ = mb.payload(arch_path, tm0_name, s_ents, False)
+                        except Exception:
+                            tm0_raw = None
+                        if tm0_raw:
+                            tm0_res = build_track_entry(
+                                tm0_name, f"{rel_arch}#{tm0_name}", tm0_raw, key, fallback_mat_rec=base_mat_rec
+                            )
+                            if tm0_res:
+                                entries.append(tm0_res[0])
     return entries
 
 
@@ -683,8 +742,10 @@ def audit_hero_car(disc: Path, car_file: str, label: str, extra_ct_numbers, by_e
             pass
         mat_rec = lookup_material(by_exact, by_ik, ident)
         scope = "car_livery" if key in ("dpanel.tex", "panel.tex", "body.tex") else "car_part"
-        _, prelim_delight = analyze_pixels(w, h, rgba, "concrete")
-        bible_cls, is_sign_decal, cls_reason = classify_material_bible(resolved_name, mat_rec, scope, prelim_delight)
+        prelim_alpha, prelim_delight = analyze_pixels(w, h, rgba, "concrete")
+        bible_cls, is_sign_decal, cls_reason = classify_material_bible(
+            resolved_name, mat_rec, scope, prelim_delight, alpha_mode=prelim_alpha.get("alpha_mode", "opaque")
+        )
         alpha_info, delight_info = analyze_pixels(w, h, rgba, bible_cls)
         uv_info = finalize_uv_stats(uv_stats.get(key))
         # Car body liveries are strictly UV atlas (0..1 decals/numbers!)
@@ -872,8 +933,10 @@ def audit_race_props(disc: Path, by_exact, by_ik):
         except Exception:
             pass
         mat_rec = lookup_material(by_exact, by_ik, ident)
-        _, prelim_delight = analyze_pixels(w, h, rgba, "concrete")
-        bible_cls, is_sign_decal, cls_reason = classify_material_bible(m["name"], mat_rec, "race_prop", prelim_delight)
+        prelim_alpha, prelim_delight = analyze_pixels(w, h, rgba, "concrete")
+        bible_cls, is_sign_decal, cls_reason = classify_material_bible(
+            m["name"], mat_rec, "race_prop", prelim_delight, alpha_mode=prelim_alpha.get("alpha_mode", "opaque")
+        )
         alpha_info, delight_info = analyze_pixels(w, h, rgba, bible_cls)
         uv_key = tname.lower().replace(".tm0", ".tex")
         uv_info = finalize_uv_stats(uv_stats.get(tname.lower()) or uv_stats.get(uv_key))
@@ -912,7 +975,8 @@ def audit_shared_vehicle_parts(disc: Path, by_exact, by_ik):
         ("DATA/RES/HOBBYSET.RES", "Chassis.tex",  "metal_rust", False),
         ("DATA/RES/HOBBYSET.RES", "Engine.tex",   "metal_rust", True),
         ("DATA/RES/PART.RES",     "steer1.tex",   "rubber",     True),
-        ("DATA/RES/RACE.RES",     "Drvr_hlm.tex", "concrete",   True),
+        ("DATA/RES/RACE.RES",     "Drvr_hlm.tex", "car_paint",  True),
+        ("DATA/RES/RACE.RES",     "Helmet1.tex",  "car_paint",  True),
         ("DATA/CAR/BUS.CAR",      "BIntr.tex",    "metal_rust", True),
         ("DATA/TRACKS/AFTON.TRK", "obswall.tex",  "concrete",   False),
     ]
@@ -922,41 +986,44 @@ def audit_shared_vehicle_parts(disc: Path, by_exact, by_ik):
         if not arch.is_file():
             continue
         ents = mb.directory(arch)
-        m = next((e for e in ents if e["name"].lower() == fname.lower()), None)
-        if not m:
-            continue
-        raw, _ = mb.payload(arch, m["name"], ents, False)
-        try:
-            w, h, rgba, _ = decode_preview(raw)
-            ident = texture_identity(raw)
-        except Exception:
-            continue
-        mat_rec = lookup_material(by_exact, by_ik, ident)
-        alpha_info, delight_info = analyze_pixels(w, h, rgba, forced_cls)
-        bible = MATERIAL_BIBLE[forced_cls]
-        results.append({
-            "source_group": "shared_vehicle_parts",
-            "texture_name": m["name"],
-            "asset_id": f"{rel_arch}#{m['name']}",
-            "identity": ident,
-            "native_size": [w, h],
-            "material_table_match": mat_rec["id"] if mat_rec else None,
-            "material_table_surface": mat_rec["surface"] if mat_rec else None,
-            "bucket1_uv": {"uv_mode": "atlas", "tri_count": 500, "uv_bounds": [0, 0, 1, 1], "meters_per_tile": 1.5},
-            "bucket1_alpha": alpha_info,
-            "bucket2_material_bible": {
-                "class": forced_cls,
-                "classification_reason": "shared_vehicle_part",
-                "is_sign_or_decal": is_decal,
-                "metallic_range": bible["metallic_range"],
-                "roughness_range": bible["roughness_range"],
-                "albedo_srgb_lum_clamp": bible["albedo_srgb_lum_clamp"],
-                "clearcoat_range": bible["clearcoat_range"],
-                "allow_normal_from_albedo": not is_decal,
-                "target_resolution": 512,
-            },
-            "bucket3_delighting": delight_info,
-        })
+        stem, ext = os.path.splitext(fname)
+        cand_names = [fname] + ([stem + ".tm0"] if ext.lower() != ".tm0" else [])
+        for cand in cand_names:
+            m = next((e for e in ents if e["name"].lower() == cand.lower()), None)
+            if not m:
+                continue
+            raw, _ = mb.payload(arch, m["name"], ents, False)
+            try:
+                w, h, rgba, _ = decode_preview(raw)
+                ident = texture_identity(raw)
+            except Exception:
+                continue
+            mat_rec = lookup_material(by_exact, by_ik, ident)
+            alpha_info, delight_info = analyze_pixels(w, h, rgba, forced_cls)
+            bible = MATERIAL_BIBLE[forced_cls]
+            results.append({
+                "source_group": "shared_vehicle_parts",
+                "texture_name": m["name"],
+                "asset_id": f"{rel_arch}#{m['name']}",
+                "identity": ident,
+                "native_size": [w, h],
+                "material_table_match": mat_rec["id"] if mat_rec else None,
+                "material_table_surface": mat_rec["surface"] if mat_rec else None,
+                "bucket1_uv": {"uv_mode": "atlas", "tri_count": 500, "uv_bounds": [0, 0, 1, 1], "meters_per_tile": 1.5},
+                "bucket1_alpha": alpha_info,
+                "bucket2_material_bible": {
+                    "class": forced_cls,
+                    "classification_reason": "shared_vehicle_part",
+                    "is_sign_or_decal": is_decal,
+                    "metallic_range": bible["metallic_range"],
+                    "roughness_range": bible["roughness_range"],
+                    "albedo_srgb_lum_clamp": bible["albedo_srgb_lum_clamp"],
+                    "clearcoat_range": bible["clearcoat_range"],
+                    "allow_normal_from_albedo": not is_decal,
+                    "target_resolution": 512,
+                },
+                "bucket3_delighting": delight_info,
+            })
     return results
 
 
@@ -1029,8 +1096,10 @@ def audit_all_vehicles(disc: Path, by_exact, by_ik):
                 continue
             mat_rec = lookup_material(by_exact, by_ik, ident)
             scope = "car_livery" if (key in ("dpanel.tex", "panel.tex", "body.tex") or "DATA/RES/CT.RES" in aid) else "car_part"
-            _, prelim_delight = analyze_pixels(w, h, rgba, "concrete")
-            bible_cls, is_sign_decal, cls_reason = classify_material_bible(resolved_name, mat_rec, scope, prelim_delight)
+            prelim_alpha, prelim_delight = analyze_pixels(w, h, rgba, "concrete")
+            bible_cls, is_sign_decal, cls_reason = classify_material_bible(
+                resolved_name, mat_rec, scope, prelim_delight, alpha_mode=prelim_alpha.get("alpha_mode", "opaque")
+            )
             alpha_info, delight_info = analyze_pixels(w, h, rgba, bible_cls)
             uv_info = finalize_uv_stats(uv_stats.get(key))
             if scope == "car_livery":

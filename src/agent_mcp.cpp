@@ -82,6 +82,58 @@ constexpr int kViewWidth = 1280;
 void sleep_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 double seconds_since(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
 
+std::string canonical_track_stem(const std::string &name) {
+    size_t b = 0, e = name.size();
+    while (b < e && (name[b] == ' ' || name[b] == '\t' || name[b] == '\r' || name[b] == '\n')) ++b;
+    while (e > b && (name[e - 1] == ' ' || name[e - 1] == '\t' || name[e - 1] == '\r' || name[e - 1] == '\n')) --e;
+    std::string k = name.substr(b, e - b);
+    for (char &c : k) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    if (const auto slash = k.find_last_of("/\\"); slash != std::string::npos) k.erase(0, slash + 1);
+    if (k.size() > 9 && k.compare(k.size() - 9, 9, ".eodtrack") == 0) k.resize(k.size() - 9);
+    else if (k.size() > 4 && k.compare(k.size() - 4, 4, ".trk") == 0) k.resize(k.size() - 4);
+    static constexpr struct { const char *alias; const char *stem; } kAliases[] = {
+        {"afton", "AFTON"}, {"woodly", "AFTON"},
+        {"bemidji", "BEMIDJI"}, {"bemidj_1", "BEMIDJI"}, {"hampton", "BEMIDJI"},
+        {"spring_1", "SPRING_1"}, {"springfield", "SPRING_1"}, {"ashland", "SPRING_1"},
+        {"homebase", "HOMEBASE"}, {"homeba_1", "HOMEBASE"}, {"home", "HOMEBASE"},
+        {"emptyt_1", "EMPTYT_1"}, {"emptytrack", "EMPTYT_1"},
+        {"dennis_1", "DENNISON"}, {"dennison", "DENNISON"},
+        {"hastin_1", "HASTINGS"}, {"hastings", "HASTINGS"},
+        {"mankat_1", "MANKATO"}, {"mankato", "MANKATO"},
+    };
+    for (const auto &a : kAliases) {
+        if (k == a.alias) return a.stem;
+    }
+    for (char &c : k) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    return k;
+}
+
+std::string track_display_name_of(const std::string &name) {
+    if (name.empty()) return {};
+    const std::string stem = canonical_track_stem(name);
+    static constexpr struct { const char *stem; const char *display; } kDisplay[] = {
+        {"AFTON", "Woodly"},
+        {"ANOKA", "Anoka"},
+        {"BAXTER", "Baxter"},
+        {"BEMIDJI", "Hampton"},
+        {"DENNISON", "Dennison"},
+        {"DUNDAS", "Dundas"},
+        {"EAGAN", "Eagan"},
+        {"GILROY", "Gilroy"},
+        {"HASTINGS", "Hastings"},
+        {"HOMEBASE", "Home"},
+        {"KENYON", "Kenyon"},
+        {"MANKATO", "Mankato"},
+        {"SPRING_1", "Ashland"},
+        {"WELCH", "Welch"},
+        {"EMPTYT_1", "EmptyTrack"},
+    };
+    for (const auto &d : kDisplay) {
+        if (stem == d.stem) return d.display;
+    }
+    return name;
+}
+
 // ---- the running game --------------------------------------------------------------------------
 struct Session {
     long pid = 0;
@@ -1741,7 +1793,8 @@ void Agent::add_tools() {
              const Json pre_tel = ask({{"cmd", "render.telemetry"}});
              const Json pre_ws = ask({{"cmd", "world.full_state"}});
              const bool was_racing = pre_ws.value("screen", "") == "race_live" || pre_ws.value("screen", "") == "race_paused" || pre_tel.value("car_count", 0u) > 0u;
-             const std::string pre_track = pre_tel.value("track", "");
+             const std::string pre_track = canonical_track_stem(pre_tel.value("track", ""));
+             const std::string req_track = canonical_track_stem(track);
              const uint32_t pre_tick = pre_tel.value("race_tick", 0u);
 
              Json req = {
@@ -1770,25 +1823,31 @@ void Agent::add_tools() {
                  const std::string scr = final_ws.value("screen", "");
                  const uint32_t cars = final_tel.value("car_count", 0u);
                  const uint32_t tick = final_tel.value("race_tick", 0u);
-                 const std::string cur_track = final_tel.value("track", "");
+                 const std::string cur_track_raw = final_tel.value("track", "");
+                 const std::string cur_track = canonical_track_stem(cur_track_raw);
                  if (!saw_transition) {
                      if (scr != "race_live" || cars == 0u || tick < pre_tick || (!cur_track.empty() && cur_track != pre_track)) {
                          saw_transition = true;
                      }
                  }
-                 if (saw_transition && scr == "race_live" && cars > 0u && tick >= 2u && !cur_track.empty()) {
+                 const bool track_settled = (req_track == pre_track) || (cur_track != pre_track);
+                 if (saw_transition && scr == "race_live" && cars > 0u && tick >= 2u && !cur_track.empty() && track_settled) {
                      break;
                  }
                  if (Clock::now() > deadline) {
-                     fail("Timed out waiting for race_live on " + track + " (now screen=" + scr + ", track=" + cur_track + ", cars=" + std::to_string(cars) + ")");
+                     fail("Timed out waiting for race_live on " + track + " (now screen=" + scr + ", track=" + cur_track_raw + ", cars=" + std::to_string(cars) + ")");
                  }
                  sleep_ms(100);
              }
+             const std::string final_track = final_tel.value("track", "");
+             std::string final_display = final_tel.value("track_display_name", "");
+             if (final_display.empty()) final_display = track_display_name_of(final_track);
              Result r;
              r.data = {
                  {"ok", true},
                  {"requested_track", track},
-                 {"track", final_tel.value("track", "")},
+                 {"track", final_track},
+                 {"track_display_name", final_display},
                  {"screen", final_ws.value("screen", "")},
                  {"car_count", final_tel.value("car_count", 0u)},
                  {"race_tick", final_tel.value("race_tick", 0u)},
@@ -1807,8 +1866,8 @@ void Agent::add_tools() {
              return raw(std::move(req));
          }},
         {"puppet_car",
-         "Teleport, orient (yaw/pitch/roll), stack, safely ground-snap without orbiting or floating wheels, reset, freeze, or isolate/hide vehicles.",
-         R"j({"slot":{"type":"integer","minimum":0,"maximum":127,"description":"Vehicle slot (default 0)"},"pos":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":3,"description":"World [x,z] or [x,y,z]"},"snap_ground":{"type":"boolean","description":"Raycast floor & add y_offset (defaults true whenever pos is provided)"},"roof_y":{"type":"number","description":"Roof ceiling Y when placing under a roof; raycasts downward from roof_y - 0.5"},"y_offset":{"type":"number","description":"Clearance above ground when snap_ground is true (default +0.50m) or above target car for on_top_of_slot (default +2.2m)"},"on_top_of_slot":{"type":"integer","minimum":0,"maximum":127},"yaw_deg":{"type":"number"},"pitch_deg":{"type":"number"},"roll_deg":{"type":"number"},"yaw":{"type":"number"},"pitch":{"type":"number"},"roll":{"type":"number"},"upright":{"type":"boolean"},"zero_vel":{"type":"boolean"},"reset":{"type":"boolean","description":"Repair & reset car first"},"freeze":{"type":"boolean","description":"Freeze/unfreeze this slot in place across frames"},"freeze_slots":{"type":"array","items":{"type":"integer"}},"unfreeze_slots":{"type":"array","items":{"type":"integer"}},"isolate_slots":{"type":"array","items":{"type":"integer"}},"hide_others":{"type":"boolean"},"clear_puppets":{"type":"boolean"}})j",
+         "Teleport, orient (yaw/pitch/roll), set linear/angular velocity (vel/angvel), stack, safely ground-snap without orbiting or floating wheels, reset, freeze, or isolate/hide vehicles.",
+         R"j({"slot":{"type":"integer","minimum":0,"maximum":127,"description":"Vehicle slot (default 0)"},"pos":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":3,"description":"World [x,z] or [x,y,z]"},"vel":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"Linear velocity [vx,vy,vz] in m/s"},"angvel":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"Angular velocity [wx,wy,wz] in rad/s"},"snap_ground":{"type":"boolean","description":"Raycast floor & add y_offset (defaults true whenever pos is provided)"},"roof_y":{"type":"number","description":"Roof ceiling Y when placing under a roof; raycasts downward from roof_y - 0.5"},"y_offset":{"type":"number","description":"Clearance above ground when snap_ground is true (default +0.50m) or above target car for on_top_of_slot (default +2.2m)"},"on_top_of_slot":{"type":"integer","minimum":0,"maximum":127},"yaw_deg":{"type":"number"},"pitch_deg":{"type":"number"},"roll_deg":{"type":"number"},"yaw":{"type":"number"},"pitch":{"type":"number"},"roll":{"type":"number"},"upright":{"type":"boolean"},"zero_vel":{"type":"boolean","description":"Zero velocity & controls (defaults false when vel or angvel is provided)"},"reset":{"type":"boolean","description":"Repair & reset car first"},"freeze":{"type":"boolean","description":"Freeze/unfreeze this slot in place across frames"},"freeze_slots":{"type":"array","items":{"type":"integer"}},"unfreeze_slots":{"type":"array","items":{"type":"integer"}},"isolate_slots":{"type":"array","items":{"type":"integer"}},"hide_others":{"type":"boolean"},"clear_puppets":{"type":"boolean"}})j",
          {},
          [this](const Json &a) {
              const int slot = get(a, "slot", 0);
@@ -1833,15 +1892,19 @@ void Agent::add_tools() {
                  }
                  out["puppet"] = command(std::move(preq));
              }
+             const bool has_explicit_vel = a.contains("vel") || a.contains("angvel");
              const bool has_pose = a.contains("pos") || a.contains("on_top_of_slot") || a.contains("yaw_deg") ||
                                    a.contains("pitch_deg") || a.contains("roll_deg") || a.contains("yaw") ||
                                    a.contains("pitch") || a.contains("roll") || a.contains("upright") ||
-                                   a.contains("snap_ground") || a.contains("zero_vel");
+                                   a.contains("snap_ground") || a.contains("zero_vel") || has_explicit_vel;
              if (has_pose) {
                  Json preq = {{"cmd", "car.pose"}, {"slot", slot}};
-                 for (const char *k : {"pos", "roof_y", "y_offset", "on_top_of_slot", "yaw_deg", "pitch_deg",
+                 for (const char *k : {"pos", "vel", "angvel", "roof_y", "y_offset", "on_top_of_slot", "yaw_deg", "pitch_deg",
                                        "roll_deg", "yaw", "pitch", "roll", "upright", "zero_vel"}) {
                      if (a.contains(k)) preq[k] = a[k];
+                 }
+                 if (has_explicit_vel && !a.contains("zero_vel")) {
+                     preq["zero_vel"] = false;
                  }
                  if (a.contains("snap_ground")) {
                      preq["snap_ground"] = a["snap_ground"];
@@ -1893,8 +1956,8 @@ void Agent::add_tools() {
              return r;
          }},
         {"puppet_render",
-         "Control real-time shadow sun direction (presets: noon, sunset, dusk, grazing, auto, or custom angles/dir) and shadow/PBR debug mode (0=Final PBR+GI, 1=Cascade/AO Mask, 2=Indirect GI Only, 3=Stock PS2 A/B, 4=Normals, 5=Roughness, 6=Metallic, 7=Specular Only).",
-         R"j({"sun_preset":{"type":"string","enum":["noon","sunset","dusk","grazing","auto"]},"sun_enabled":{"type":"boolean"},"azimuth_deg":{"type":"number"},"elevation_deg":{"type":"number"},"dir":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"debug_mode":{"type":"integer","minimum":0,"maximum":7}})j",
+         "Control real-time shadow sun direction (presets: noon, sunset, dusk, grazing, auto, or custom angles/dir), classic_sky toggle, and shadow/PBR debug mode (0=Final PBR+GI, 1=Cascade/AO Mask, 2=Indirect GI Only, 3=Stock PS2 A/B, 4=Normals, 5=Roughness, 6=Metallic, 7=Specular Only, 8=HDR Bloom Audit, 9=3D Depth Haze/sky_vis Audit, 10=Missing PBR Audit).",
+         R"j({"sun_preset":{"type":"string","enum":["noon","sunset","dusk","grazing","auto"]},"sun_enabled":{"type":"boolean"},"azimuth_deg":{"type":"number"},"elevation_deg":{"type":"number"},"dir":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"debug_mode":{"type":"integer","minimum":0,"maximum":10},"classic_sky":{"type":"boolean","description":"Use classic PS2 sky instead of HDRI sky"}})j",
          {},
          [this](const Json &a) {
              Json out = {{"ok", true}};
@@ -1917,8 +1980,11 @@ void Agent::add_tools() {
                  if (a.contains("dir")) sreq["dir"] = a["dir"];
                  out["sun"] = command(std::move(sreq));
              }
-             if (a.contains("debug_mode")) {
-                 out["debug"] = command({{"cmd", "shadow.debug"}, {"mode", get(a, "debug_mode", 0)}});
+             if (a.contains("debug_mode") || a.contains("classic_sky")) {
+                 Json dreq = {{"cmd", "shadow.debug"}};
+                 if (a.contains("debug_mode")) dreq["mode"] = std::clamp(get(a, "debug_mode", 0), 0, 10);
+                 if (a.contains("classic_sky")) dreq["classic_sky"] = get(a, "classic_sky", false);
+                 out["debug"] = command(std::move(dreq));
              }
              Result r;
              r.data = std::move(out);

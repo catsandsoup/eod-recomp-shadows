@@ -96,6 +96,7 @@ void classify_and_avg(DecodedTexture &out) {
     const size_t npx = size_t(out.width) * size_t(out.height);
     if (!npx) return;
     uint64_t sr = 0, sg = 0, sb = 0, cnt = 0;
+    uint8_t min_a = 255;
     bool any_trans = false;
     bool any_partial = false;
     for (size_t i = 0; i < npx; ++i) {
@@ -103,7 +104,8 @@ void classify_and_avg(DecodedTexture &out) {
         const uint8_t g = out.rgba[i * 4 + 1];
         const uint8_t b = out.rgba[i * 4 + 2];
         const uint8_t a = out.rgba[i * 4 + 3];
-        if (a < 250) {
+        if (a < min_a) min_a = a;
+        if (a < 240) {
             any_trans = true;
             if (a > 12) any_partial = true;
         }
@@ -111,7 +113,7 @@ void classify_and_avg(DecodedTexture &out) {
             sr += r; sg += g; sb += b; ++cnt;
         }
     }
-    if (!any_trans) out.alpha_kind = "opaque";
+    if (min_a >= 240 || !any_trans) out.alpha_kind = "opaque";
     else out.alpha_kind = any_partial ? "blend" : "cutout";
     if (cnt > 0) {
         out.average_rgb = {
@@ -119,6 +121,56 @@ void classify_and_avg(DecodedTexture &out) {
             static_cast<uint8_t>(sg / cnt),
             static_cast<uint8_t>(sb / cnt),
         };
+    }
+}
+
+// Spread opaque (a > 0) neighbor RGB into alpha == 0 pixels without altering alpha.
+// Eliminates PS2 CLUT chroma-key (e.g. magenta 255,0,255) bleeding across cutout edges.
+void dilate_zero_alpha_rgb(std::vector<uint8_t> &rgba, uint32_t w, uint32_t h, int passes = 8) {
+    if (!w || !h || rgba.size() < size_t(w) * size_t(h) * 4u) return;
+    const size_t n = size_t(w) * size_t(h);
+    std::vector<uint8_t> valid(n, 0);
+    size_t missing = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (rgba[i * 4u + 3u] > 0) valid[i] = 1;
+        else ++missing;
+    }
+    if (missing == 0 || missing == n) return;
+    static constexpr int kDx[8] = {-1, 0, 1, -1, 1, -1, 0, 1};
+    static constexpr int kDy[8] = {-1, -1, -1, 0, 0, 1, 1, 1};
+    std::vector<uint8_t> src_rgba;
+    std::vector<uint8_t> src_valid;
+    for (int pass = 0; pass < passes && missing > 0; ++pass) {
+        src_rgba = rgba;
+        src_valid = valid;
+        size_t filled = 0;
+        for (uint32_t y = 0; y < h; ++y) {
+            for (uint32_t x = 0; x < w; ++x) {
+                const size_t idx = size_t(y) * w + x;
+                if (src_valid[idx]) continue;
+                uint32_t sr = 0, sg = 0, sb = 0, cnt = 0;
+                for (int k = 0; k < 8; ++k) {
+                    const int nx = int(x) + kDx[k];
+                    const int ny = int(y) + kDy[k];
+                    if (nx < 0 || nx >= int(w) || ny < 0 || ny >= int(h)) continue;
+                    const size_t ni = size_t(ny) * w + size_t(nx);
+                    if (!src_valid[ni]) continue;
+                    sr += src_rgba[ni * 4u + 0u];
+                    sg += src_rgba[ni * 4u + 1u];
+                    sb += src_rgba[ni * 4u + 2u];
+                    ++cnt;
+                }
+                if (cnt > 0) {
+                    rgba[idx * 4u + 0u] = static_cast<uint8_t>((sr + cnt / 2u) / cnt);
+                    rgba[idx * 4u + 1u] = static_cast<uint8_t>((sg + cnt / 2u) / cnt);
+                    rgba[idx * 4u + 2u] = static_cast<uint8_t>((sb + cnt / 2u) / cnt);
+                    valid[idx] = 1;
+                    ++filled;
+                }
+            }
+        }
+        if (filled == 0) break;
+        missing -= filled;
     }
 }
 
@@ -289,6 +341,7 @@ bool decode_texture(const uint8_t *data, size_t size, DecodedTexture &out, std::
     }
 
     classify_and_avg(out);
+    dilate_zero_alpha_rgb(out.rgba, out.width, out.height, 8);
     error.clear();
     return true;
 }
@@ -303,26 +356,38 @@ std::vector<uint8_t> downsample_rgba_box(const uint8_t *rgba, uint32_t src_w, ui
         for (uint32_t x = 0; x < dst_w; ++x) {
             const uint32_t x0 = (x * src_w) / dst_w;
             const uint32_t x1 = std::max(x0 + 1u, ((x + 1u) * src_w) / dst_w);
-            uint32_t sr = 0, sg = 0, sb = 0, sa = 0, n = 0;
+            uint64_t wr = 0, wg = 0, wb = 0, sa = 0;
+            uint64_t ur = 0, ug = 0, ub = 0, n = 0;
             for (uint32_t sy = y0; sy < y1; ++sy) {
                 for (uint32_t sx = x0; sx < x1; ++sx) {
                     const size_t p = (size_t(sy) * src_w + sx) * 4u;
-                    sr += rgba[p + 0];
-                    sg += rgba[p + 1];
-                    sb += rgba[p + 2];
-                    sa += rgba[p + 3];
+                    const uint64_t a = rgba[p + 3];
+                    wr += uint64_t(rgba[p + 0]) * a;
+                    wg += uint64_t(rgba[p + 1]) * a;
+                    wb += uint64_t(rgba[p + 2]) * a;
+                    sa += a;
+                    ur += rgba[p + 0];
+                    ug += rgba[p + 1];
+                    ub += rgba[p + 2];
                     ++n;
                 }
             }
             const size_t dp = (size_t(y) * dst_w + x) * 4u;
             if (n > 0) {
-                out[dp + 0] = static_cast<uint8_t>(sr / n);
-                out[dp + 1] = static_cast<uint8_t>(sg / n);
-                out[dp + 2] = static_cast<uint8_t>(sb / n);
-                out[dp + 3] = static_cast<uint8_t>(sa / n);
+                if (sa > 0) {
+                    out[dp + 0] = static_cast<uint8_t>((wr + sa / 2u) / sa);
+                    out[dp + 1] = static_cast<uint8_t>((wg + sa / 2u) / sa);
+                    out[dp + 2] = static_cast<uint8_t>((wb + sa / 2u) / sa);
+                } else {
+                    out[dp + 0] = static_cast<uint8_t>((ur + n / 2u) / n);
+                    out[dp + 1] = static_cast<uint8_t>((ug + n / 2u) / n);
+                    out[dp + 2] = static_cast<uint8_t>((ub + n / 2u) / n);
+                }
+                out[dp + 3] = static_cast<uint8_t>((sa + n / 2u) / n);
             }
         }
     }
+    dilate_zero_alpha_rgb(out, dst_w, dst_h, 8);
     return out;
 }
 

@@ -489,6 +489,7 @@ struct Renderer {
         uint64_t ib_bytes = 0;
         std::vector<std::unique_ptr<Texture>> textures;
         std::vector<uint8_t> tex_additive;
+        std::vector<uint8_t> tex_skyline_cutout;
         std::vector<uint8_t> tex_fake_shadow;
         std::vector<uint8_t> tex_non_caster;
         std::vector<uint8_t> tex_emissive_lamp;
@@ -4517,12 +4518,14 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
                 pbr_flg |= 4u;
             gbuf_caster_draws.push_back({want_pipe, want_ds, ci, pbr_flg});
         }
-        // One-shot live runtime PBR coverage dump when dbg_pbr_missing (debug_mode == 10) is active!
+        // One-shot live runtime PBR coverage dump when dbg_pbr_missing (debug_mode == 10) is active
+        // and EOD_PBR_AUDIT_OUT specifies an output file path.
         if (dbg_mode == 10) {
+            const char *audit_out = std::getenv("EOD_PBR_AUDIT_OUT");
             static uint64_t last_dump_frame = ~0ull;
-            if (last_dump_frame != input.shadow.frame) {
+            if (audit_out && audit_out[0] != '\0' && last_dump_frame != input.shadow.frame) {
                 last_dump_frame = input.shadow.frame;
-                if (FILE *fp = std::fopen("/Users/monty/.gemini/antigravity/brain/0e1b5f34-eaf9-452a-89d2-14d7373e18e1/scratch/anoka_runtime_pbr_audit.tsv", "w")) {
+                if (FILE *fp = std::fopen(audit_out, "w")) {
                     std::fprintf(fp, "role\tmapped\tdraws\tw\th\tsurface\tmat_id\ttex_key\n");
                     struct StatRow { std::string role; bool mapped; uint32_t draws; uint32_t w; uint32_t h; std::string surf; std::string id; uint64_t tkey; };
                     std::unordered_map<uint64_t, StatRow> seen;
@@ -9207,6 +9210,7 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
     }
     ct.textures.clear();
     ct.tex_additive.clear();
+    ct.tex_skyline_cutout.clear();
     ct.tex_fake_shadow.clear();
     ct.tex_non_caster.clear();
     ct.tex_emissive_lamp.clear();
@@ -9297,6 +9301,7 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
     const auto textures = room ? std::span<const eod::assets::TextureDesc>(room->textures) : world->textures;
     ct.textures.resize(textures.size());
     ct.tex_additive.assign(textures.size(), 0u);
+    ct.tex_skyline_cutout.assign(textures.size(), 0u);
     ct.tex_fake_shadow.assign(textures.size(), 0u);
     ct.tex_non_caster.assign(textures.size(), 0u);
     ct.tex_emissive_lamp.assign(textures.size(), 0u);
@@ -9372,7 +9377,8 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
             std::string low;
             low.reserve(sv.size());
             for (unsigned char c : sv) low.push_back(char(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c));
-            strip_skyline_bg = (!room && low == "skylin2.tex");
+            strip_skyline_bg = (!room && (low == "skylin2.tex" || low == "skylblur.tex"));
+            if (strip_skyline_bg || (!room && low == "skyline.tex")) ct.tex_skyline_cutout[i] = 1u;
             const auto &gs = tgeom[i];
             const double avg_ny = (gs.tris > 0) ? (gs.sum_abs_ny / double(gs.tris)) : 0.0;
             const bool is_flat_ground_sheet = (!room && gs.tris >= 16u && avg_ny > 0.85 && gs.y_max < 15.0f);
@@ -9395,11 +9401,11 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
             const bool is_add = (!ct.tex_fake_shadow[i]) &&
                                 (low.find("flare") != std::string::npos ||
                                  low.find("glow") != std::string::npos ||
-                                 // Light on solid black in the disc's tracks (bridge stars, lamps, lens spots)
-                                 // + Anoka opaque night skyline cards (skylblur/skylin2) so dark edges vanish seamlessly!
+                                 // Light on solid black in the disc's tracks (bridge stars, lamps, lens spots).
+                                 // Skyline cards (skylin2/skylblur/skyline) render as depth-writing cutout instead
+                                 // so comp_scene_depth > 1e-5 and ps_sun_composite preserves them over the night sky.
                                  low == "glare.tex" || low == "lt-1.tex" || low == "redlight.tex" ||
-                                 low == "ma-blit3.tex" || low == "lensf.tex" || low == "lensf2.tex" ||
-                                 low == "skylblur.tex" || low == "skylin2.tex");
+                                 low == "ma-blit3.tex" || low == "lensf.tex" || low == "lensf2.tex");
             if (is_add) ct.tex_additive[i] = 1u;
             const bool is_sky = (surf == "sky" || surf == "backdrop" ||
                                  low.find("sky") != std::string_view::npos ||
@@ -9472,10 +9478,18 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
                 if (strip_skyline_bg) {
                     for (uint32_t x = 0; x < lw; ++x) {
                         const uint8_t r = srow[x * 4 + 0], g = srow[x * 4 + 1], b = srow[x * 4 + 2];
-                        drow[x * 4 + 0] = (r > 54u) ? uint8_t(r - 54u) : 0u;
-                        drow[x * 4 + 1] = (g > 56u) ? uint8_t(g - 56u) : 0u;
-                        drow[x * 4 + 2] = (b > 62u) ? uint8_t(b - 62u) : 0u;
-                        drow[x * 4 + 3] = srow[x * 4 + 3];
+                        const uint8_t pk = std::max({r, g, b});
+                        if (pk <= 12u) {
+                            drow[x * 4 + 0] = 0u;
+                            drow[x * 4 + 1] = 0u;
+                            drow[x * 4 + 2] = 0u;
+                            drow[x * 4 + 3] = 0u;
+                        } else {
+                            drow[x * 4 + 0] = (r > 10u) ? uint8_t(r - 10u) : 0u;
+                            drow[x * 4 + 1] = (g > 10u) ? uint8_t(g - 10u) : 0u;
+                            drow[x * 4 + 2] = (b > 12u) ? uint8_t(b - 12u) : 0u;
+                            drow[x * 4 + 3] = uint8_t(std::min<uint32_t>(255u, uint32_t(pk) * 8u));
+                        }
                     }
                 } else {
                     std::memcpy(drow, srow, src_row);
@@ -9495,7 +9509,7 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
             low_name.reserve(sv.size());
             for (unsigned char c : sv) low_name.push_back(char(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c));
             t->pbr_packed_orm = pbr_bible_orm_for_material(mrec, false, low_name);
-            t->pbr_pack_idx = find_pbr_pack_entry(td.index_key, td.palette_key, td.width, td.height, low_name);
+            t->pbr_pack_idx = strip_skyline_bg ? -1 : find_pbr_pack_entry(td.index_key, td.palette_key, td.width, td.height, low_name);
             if (t->pbr_pack_idx >= 0) {
                 prewarm_pbr_texture(t.get());
             }
@@ -9530,9 +9544,12 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
             low.reserve(sv.size());
             for (unsigned char c : sv) low.push_back(char(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c));
             if (low.find("fenc") != std::string::npos || low.find("soda") != std::string::npos ||
-                low.find("wall") != std::string::npos || low.find("sign") != std::string::npos) continue;
+                low.find("wall") != std::string::npos || low.find("sign") != std::string::npos ||
+                low.find("hay") != std::string::npos || low.find("bale") != std::string::npos ||
+                low.find("straw") != std::string::npos) continue;
             const int32_t midx = material_of({textures[i].index_key, textures[i].palette_key, textures[i].width, textures[i].height});
             const std::string_view surf = (midx >= 0) ? std::string_view(g_mats[size_t(midx)].surface) : std::string_view{};
+            if (surf == "hay" || surf == "straw") continue;
             if (surf == "grass_ground" || low.find("grs") != std::string::npos || low.find("grass") != std::string::npos) {
                 is_grass_tex[i] = 1u;
             }
@@ -9867,6 +9884,12 @@ void draw_cooked_world(const WorldSubmission &cmd) {
                         mode_x |= M_TME;
                         if (tex_idx < ct.tex_additive.size() && ct.tex_additive[tex_idx]) {
                             pipe_key = pipe_add;
+                        } else if (tex_idx < ct.tex_skyline_cutout.size() && ct.tex_skyline_cutout[tex_idx]) {
+                            // Night skyline cards write depth with alpha-tested cutout so comp_scene_depth > 1e-5
+                            // and ps_sun_composite preserves the silhouette above the procedural night sky.
+                            pipe_key = pipe_opaque;
+                            mode_x |= M_TCC | M_ATE | (5u << M_ATST_SHIFT) | M_AFAIL_DISCARD;
+                            mode_y = 64u;
                         } else if (mat.alpha == eod::assets::AlphaKind::Cutout) {
                             mode_x |= M_TCC | M_ATE | (5u << M_ATST_SHIFT) | M_AFAIL_DISCARD;
                             mode_y = 192u;

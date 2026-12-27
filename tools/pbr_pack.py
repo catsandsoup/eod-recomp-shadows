@@ -81,11 +81,71 @@ def load_disc_texture(disc: Path, asset_id: str):
     return w, h, bytes(rgba)
 
 
+def dilate_zero_alpha_rgb(im: Image.Image, passes: int = 8) -> Image.Image:
+    """Spread opaque (a > 0) neighbor RGB into alpha == 0 pixels without modifying alpha.
+    Prevents PS2 CLUT magenta chroma-key pixels from ringing across cutout edges during resize."""
+    w, h = im.size
+    raw = bytearray(im.tobytes())
+    alphas = raw[3::4]
+    if 0 not in alphas or not any(alphas):
+        return im
+    n = w * h
+    valid = bytearray(1 if alphas[i] > 0 else 0 for i in range(n))
+    missing = n - sum(valid)
+    if missing == 0 or missing == n:
+        return im
+    neighbors = ((-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1))
+    for _ in range(passes):
+        if missing <= 0:
+            break
+        src_raw = bytes(raw)
+        src_valid = bytes(valid)
+        filled = 0
+        for y in range(h):
+            row = y * w
+            for x in range(w):
+                idx = row + x
+                if src_valid[idx]:
+                    continue
+                sr = sg = sb = cnt = 0
+                for dx, dy in neighbors:
+                    nx, ny = x + dx, y + dy
+                    if 0 <= nx < w and 0 <= ny < h:
+                        ni = ny * w + nx
+                        if src_valid[ni]:
+                            o = ni * 4
+                            sr += src_raw[o]
+                            sg += src_raw[o + 1]
+                            sb += src_raw[o + 2]
+                            cnt += 1
+                if cnt > 0:
+                    o = idx * 4
+                    raw[o] = (sr + cnt // 2) // cnt
+                    raw[o + 1] = (sg + cnt // 2) // cnt
+                    raw[o + 2] = (sb + cnt // 2) // cnt
+                    valid[idx] = 1
+                    filled += 1
+        if filled == 0:
+            break
+        missing -= filled
+    return Image.frombytes("RGBA", (w, h), bytes(raw))
+
+
+EXCLUDED_PACK_TOKENS = (
+    "flam", "clear.tex", "clear.tm0", "empty", "grey.tex", "grey.tm0",
+    "invisible", "ugly_x", "badtex",
+)
+
+
 def select_vertical_slice_entries(manifest: dict, all_tracks: bool = False):
     selected = {}
     for e in manifest["entries"]:
         cls = e["bucket2_material_bible"]["class"]
         if cls in ("excluded_ui_sky_emissive", "glass"):
+            continue
+        if e.get("material_table_surface") == "foliage_cutout":
+            continue
+        if (e.get("bucket1_alpha") or {}).get("alpha_max", 255) == 0:
             continue
         ident = e.get("identity")
         if not ident:
@@ -94,6 +154,9 @@ def select_vertical_slice_entries(manifest: dict, all_tracks: bool = False):
         grp = e["source_group"]
         tris = e["bucket1_uv"]["tri_count"] or 0
         tlow = e["texture_name"].lower()
+        tbase = tlow.split("->")[-1]
+        if any(tok in tbase for tok in EXCLUDED_PACK_TOKENS):
+            continue
 
         keep = all_tracks
         if not keep:
@@ -127,6 +190,8 @@ def resolution_for_entry(e: dict, all_tracks: bool = False):
     tlow = e["texture_name"].split("->")[-1].lower()
 
     if cls == "car_paint":
+        if any(k in tlow for k in ("helmet", "drvr_hlm", "_hlm")):
+            return 512, 512  # Square 1:1 painted racing helmet shell
         if any(k in tlow for k in ("296.", "540.")):
             return 2048, 1024
         if (not all_tracks) or any(k in tlow for k in (
@@ -285,8 +350,13 @@ def main():
             counts_by_res[f"{out_w}x{out_h}"] = counts_by_res.get(f"{out_w}x{out_h}", 0) + 1
 
             w, h, rgba = load_disc_texture(disc, e["asset_id"])
-            ret_im = Image.frombytes("RGBA", (w, h), rgba)
-            ret_up = ret_im.resize((out_w, out_h), Image.Resampling.BICUBIC) if (w, h) != (out_w, out_h) else ret_im
+            ret_im = dilate_zero_alpha_rgb(Image.frombytes("RGBA", (w, h), rgba), passes=8)
+            if (w, h) != (out_w, out_h):
+                rgb_up = ret_im.convert("RGB").resize((out_w, out_h), Image.Resampling.BICUBIC)
+                a_up = ret_im.getchannel("A").resize((out_w, out_h), Image.Resampling.BICUBIC)
+                ret_up = Image.merge("RGBA", (*rgb_up.split(), a_up))
+            else:
+                ret_up = ret_im
             ret_raw = tmp / "ret.rgba"
             ret_raw.write_bytes(ret_up.tobytes())
 
@@ -340,7 +410,9 @@ def main():
             if cls == "car_paint":
                 need_alb = True
             elif e["source_group"] != "shared_vehicle_parts" and not is_decal and not is_translucent_overlay:
-                if col_arg != "-" and tile and cls in ("dirt", "grass", "asphalt", "hay", "concrete", "wood", "rubber"):
+                if cls == "rubber" and not is_wheel_hub:
+                    need_alb = True
+                elif col_arg != "-" and tile and cls in ("dirt", "grass", "asphalt", "hay", "concrete", "wood", "rubber"):
                     need_alb = True
                 elif b3["needs_delighting"] and cls in ("hay", "rubber", "dirt", "grass", "concrete", "wood"):
                     need_alb = True

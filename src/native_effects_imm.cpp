@@ -139,13 +139,25 @@ constexpr uint32_t kAtlasState = 0x4D8778;     // 0x4E0000 - 30856
 constexpr uint32_t kSpriteState = 0x4D8760;    // 0x4E0000 - 30880
 constexpr uint32_t kImmState = 0x3E5848;       // 0x3E0000 + 0x5848
 constexpr uint32_t kTexStateWord = 0x4D8BB8;   // 0x4E0000 - 29768
+constexpr uint32_t kEe2DActive = 0x4CD364;     // 0x4D0000 - 11420: 1 inside Begin2DTexture (0x34D9A8) / Begin2DOverlay (0x34F830)
+constexpr uint32_t kEeRenderMode = 0x4CD468;   // 0x4D0000 - 11160: 1=3D, 2=TextureSlotBegin/Begin2DTexture, 3=Begin2DOverlay (0x34F830)
 
 // Cockpit quad marker: set when 0x35CAA0 is invoked from 0x219C48 (RA 0x21A064)
 bool g_cockpit_quad_scope = false;
-// Native 2D marker (R7 A1b, KIND_HUD): 0x35CAA0 reached through 0x34DB70 (RA kept) from the rect
-// leaf 0x11E730 (RA 0x11E834, under 0x11C278) or the frame sprite leaf 0x29E138 (RA 0x29E488);
-// the text flush 0x29A2B8 calls 0x35DF10 directly (RA 0x29A368)
+// Native 2D marker (R7 A1b, KIND_HUD): set inside 0x35CAA0 for EE 2D passes and HUD/radar/minimap
+// callers of 0x34DB70 (0x11C444, 0x11E20C, 0x11E380, 0x11E834, 0x297458, 0x29E488, 0x381FE8);
+// the text flush 0x29A2B8 calls 0x35DF10 directly (RA 0x29A368).
 bool g_hud_scope = false;
+
+// Authoritative EE 2D-pass check verified against gen/rec_098.c:
+// - 0x4CD364 != 0 is set only by Begin2DTexture (0x34D9A8) and Begin2DOverlay (0x34F830).
+// - 0x4CD468 >= 3 is set only by Begin2DOverlay (0x34F830); note that 0x4CD468 == 2 is also set
+//   by 3D immediate callers via TextureSlotBegin (0x34F8D0 / 0x34F928, e.g. sparks, skidmarks,
+//   and cockpit quad 0x21A064), so we check >= 3 to never misclassify 3D particles/cockpit as HUD.
+inline bool ee_in_2d_pass() {
+    return !native::ee_in_flare() && !native::ee_in_water() &&
+           (lwu(kEe2DActive) != 0u || lwu(kEeRenderMode) >= 3u);
+}
 
 // ---- Particles (0x4D8798, VU1 0x08E0) ---------------------------------------------------------
 
@@ -633,9 +645,12 @@ void immediate_begin() {
 
     call(f_0035BA10, 0x35DF24);
 
-    // Start general immediate / cockpit stream if not already inside water or flare
+    // Start general immediate / cockpit / HUD stream if not already inside water or flare
     const bool track_imm = !diff_in_original_side() && !native::ee_in_water() && !native::ee_in_flare();
-    const bool hud = g_hud_scope || (uint32_t)saved_ra == 0x29A368u;
+    const uint32_t ra = (uint32_t)saved_ra;
+    // Exclude 0x305540 (secondary flare flush f_00305508, which calls 0x34D9A8 without ee_in_flare)
+    const bool hud = !g_cockpit_quad_scope &&
+                     (g_hud_scope || ra == 0x29A368u || (ra != 0x305540u && ee_in_2d_pass()));
     if (track_imm) native::ee_imm_begin(g_cockpit_quad_scope, hud);
 
     set(4, num_verts);
@@ -932,8 +947,20 @@ void immediate_draw_indexed_tris() {
     set(29, (int32_t)sp);
 
     const bool prev_cockpit = g_cockpit_quad_scope, prev_hud = g_hud_scope;
-    if ((uint32_t)saved_ra == 0x21A064u) g_cockpit_quad_scope = true;
-    if ((uint32_t)saved_ra == 0x11E834u || (uint32_t)saved_ra == 0x29E488u) g_hud_scope = true;
+    const uint32_t ra = (uint32_t)saved_ra;
+    if (ra == 0x21A064u) {
+        g_cockpit_quad_scope = true;
+    } else if (!g_cockpit_quad_scope &&
+               (ee_in_2d_pass() ||
+                ra == 0x11C444u ||  // Demo Derby radar & blips (f_0011C2F8)
+                ra == 0x11E20Cu ||  // HUD textured quad leaf
+                ra == 0x11E380u ||  // HUD textured quad leaf
+                ra == 0x11E834u ||  // HUD rect leaf (f_0011E730)
+                ra == 0x297458u ||  // Race minimap / 2D sprite (f_002972C0)
+                ra == 0x29E488u ||  // HUD frame sprite leaf (f_0029E138)
+                ra == 0x381FE8u)) { // Race minimap (f_00381D40)
+        g_hud_scope = true;
+    }
 
     set(4, num_indices);
     call(f_0035DF10, 0x35CAD4);
@@ -960,7 +987,7 @@ void immediate_draw_indexed_tris() {
     }
 
     g_cockpit_quad_scope = prev_cockpit;
-        g_hud_scope = prev_hud;
+    g_hud_scope = prev_hud;
     set64(31, saved_ra);
     set(29, (int32_t)(sp + 0x70));
 }

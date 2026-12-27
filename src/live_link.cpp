@@ -539,6 +539,35 @@ std::string to_lower_ascii(std::string s) {
     return s;
 }
 
+std::string track_display_name_of(const std::string &stem) {
+    if (stem.empty()) return {};
+    std::string k = to_lower_ascii(stem);
+    if (const auto slash = k.find_last_of("/\\"); slash != std::string::npos) k.erase(0, slash + 1);
+    if (k.size() > 9 && k.compare(k.size() - 9, 9, ".eodtrack") == 0) k.resize(k.size() - 9);
+    else if (k.size() > 4 && k.compare(k.size() - 4, 4, ".trk") == 0) k.resize(k.size() - 4);
+    static constexpr struct { const char *stem; const char *display; } kMap[] = {
+        {"afton", "Woodly"}, {"woodly", "Woodly"},
+        {"anoka", "Anoka"},
+        {"baxter", "Baxter"},
+        {"bemidji", "Hampton"}, {"bemidj_1", "Hampton"}, {"hampton", "Hampton"},
+        {"dennison", "Dennison"}, {"dennis_1", "Dennison"},
+        {"dundas", "Dundas"},
+        {"eagan", "Eagan"},
+        {"gilroy", "Gilroy"},
+        {"hastings", "Hastings"}, {"hastin_1", "Hastings"},
+        {"homebase", "Home"}, {"homeba_1", "Home"}, {"home", "Home"},
+        {"kenyon", "Kenyon"},
+        {"mankato", "Mankato"}, {"mankat_1", "Mankato"},
+        {"spring_1", "Ashland"}, {"springfield", "Ashland"}, {"ashland", "Ashland"},
+        {"welch", "Welch"},
+        {"emptyt_1", "EmptyTrack"}, {"emptytrack", "EmptyTrack"},
+    };
+    for (const auto &e : kMap) {
+        if (k == e.stem) return e.display;
+    }
+    return stem;
+}
+
 bool query_ui_tree(std::string &out_screen, std::vector<eod::live_link::UiWidgetNode> &out_widgets) {
     out_screen.clear();
     out_widgets.clear();
@@ -935,7 +964,8 @@ void execute_on_ee(const std::shared_ptr<PendingReq> &pr) {
 
         float vel[3] = {rf(car + kCarVel), rf(car + kCarVel + 4u), rf(car + kCarVel + 8u)};
         float angvel[3] = {rf(car + kCarAngVel), rf(car + kCarAngVel + 4u), rf(car + kCarAngVel + 8u)};
-        const bool do_zero = read_boolish(req, "zero_vel", teleported);
+        const bool has_explicit_vel = req.contains("vel") || req.contains("angvel");
+        const bool do_zero = read_boolish(req, "zero_vel", teleported && !has_explicit_vel);
         if (do_zero) {
             vel[0] = vel[1] = vel[2] = 0.0f;
             angvel[0] = angvel[1] = angvel[2] = 0.0f;
@@ -969,6 +999,8 @@ void execute_on_ee(const std::shared_ptr<PendingReq> &pr) {
         r["pos"] = {pose[9], pose[10], pose[11]};
         r["up"] = {pose[3], pose[4], pose[5]};
         r["fwd"] = {pose[6], pose[7], pose[8]};
+        r["vel"] = {vel[0], vel[1], vel[2]};
+        r["angvel"] = {angvel[0], angvel[1], angvel[2]};
         finish_req(pr, std::move(r));
         return;
     }
@@ -2218,8 +2250,10 @@ void execute_on_ee(const std::shared_ptr<PendingReq> &pr) {
     }
 
     if (cmd == "shadow.debug") {
-        const int mode = read_int_field(req, "mode", 0);
-        native::shadow_debug_set(mode);
+        if (req.contains("mode")) {
+            const int mode = read_int_field(req, "mode", 0);
+            native::shadow_debug_set(mode);
+        }
         if (req.contains("classic_sky")) {
             native::shadow_classic_sky_set(read_boolish(req, "classic_sky", false));
         }
@@ -2367,6 +2401,7 @@ void execute_on_ee(const std::shared_ptr<PendingReq> &pr) {
         const bool ok = ops.launch_freeroam(track, car, ai, ai_cars, event);
         Json r = make_base_reply(req, ok);
         r["track"] = track;
+        r["track_display_name"] = track_display_name_of(track);
         r["car"] = car;
         r["ai"] = ai;
         r["ai_cars"] = ai_cars;
@@ -2461,7 +2496,9 @@ void execute_on_ee(const std::shared_ptr<PendingReq> &pr) {
         }
 
         Json r = make_base_reply(req, true);
-        r["track"] = (w && w->loaded()) ? std::string(w->name()) : std::string();
+        const std::string track_stem = (w && w->loaded()) ? std::string(w->name()) : std::string();
+        r["track"] = track_stem;
+        r["track_display_name"] = track_display_name_of(track_stem);
         r["event_mask"] = event_mask;
 
         // 1. ROOFS (overhangs, covered bridges, barns, sheds, awnings above drivable floor)
@@ -2633,6 +2670,12 @@ void execute_on_ee(const std::shared_ptr<PendingReq> &pr) {
                     const auto &M = w->world_matrices[i];
                     std::string oname(w->object_name(i));
                     if (oname.empty()) oname = std::string(w->str(model.name));
+                    const std::string oname_low = to_lower_ascii(oname);
+                    auto is_false_water_name = [](const std::string &s) {
+                        return s.find("driver") != std::string::npos ||
+                               s.find("h2o-") != std::string::npos ||
+                               s.find("waterb") != std::string::npos;
+                    };
                     for (uint32_t pi = 0; pi < model.part_count; ++pi) {
                         const uint32_t part_idx = model.first_part + pi;
                         if (part_idx >= w->mesh_parts.size()) break;
@@ -2640,6 +2683,14 @@ void execute_on_ee(const std::shared_ptr<PendingReq> &pr) {
                         if (part.material >= w->materials.size()) continue;
                         const auto &mat = w->materials[part.material];
                         if ((mat.flags & eod::assets::MAT_WATER) == 0u) continue;
+                        const std::string mat_low = to_lower_ascii(std::string(w->str(mat.name)));
+                        const std::string tex_low = (mat.texture < w->textures.size())
+                                                        ? to_lower_ascii(std::string(w->str(w->textures[mat.texture].name)))
+                                                        : std::string();
+                        if (is_false_water_name(mat_low) || is_false_water_name(tex_low) ||
+                            is_false_water_name(oname_low)) {
+                            continue;
+                        }
                         eod::assets::Aabb pbox{{FLT_MAX, FLT_MAX, FLT_MAX}, {-FLT_MAX, -FLT_MAX, -FLT_MAX}};
                         double y_sum = 0.0;
                         size_t y_cnt = 0;
@@ -2657,6 +2708,13 @@ void execute_on_ee(const std::shared_ptr<PendingReq> &pr) {
                             ++y_cnt;
                         }
                         if (y_cnt == 0) continue;
+                        // Filter vertical structures (e.g. Kenyon's 52m water tower) from water body queries
+                        if (pbox.max[1] - pbox.min[1] > 3.5f) continue;
+                        const auto &obox = w->world_aabbs[i];
+                        const float oh = obox.max[1] - obox.min[1];
+                        if (oh > 3.5f && oh > std::max(obox.max[0] - obox.min[0], obox.max[2] - obox.min[2])) {
+                            continue;
+                        }
                         const float wy = static_cast<float>(y_sum / static_cast<double>(y_cnt));
                         probe_water_box(oname, "track_material", pbox, wy);
                     }
@@ -2973,7 +3031,9 @@ void execute_on_ee(const std::shared_ptr<PendingReq> &pr) {
         const auto st = native::shadow_lab_stats();
         const eod::core::TrackWorld *w = eod::engine::active_track();
         Json r = make_base_reply(req, true);
-        r["track"] = (w && w->loaded()) ? std::string(w->name()) : std::string();
+        const std::string track_stem = (w && w->loaded()) ? std::string(w->name()) : std::string();
+        r["track"] = track_stem;
+        r["track_display_name"] = track_display_name_of(track_stem);
         r["vblank"] = g_ram ? ee_r32(kAddrVblank) : 0u;
         r["race_tick"] = g_ram ? ee_r32(kAddrRaceTick) : 0u;
         r["paused"] = g_ram ? (ee_r32(kAddrPauseState) != 0u || srv.pause_hold) : srv.pause_hold;

@@ -708,10 +708,10 @@ void compute_horizon_gtao_bent(int2 px, float3 rel_w, float3 N_world, float z_ce
     out_bent = N_world;
     if (z_center > 52.0) return;
 
-    // Tight world-space AO radius (0.92m) anchors tires & undercarriages onto dirt & infield grass
-    // while strict max_thick (0.65m) prevents haloing around fence posts or distant silhouettes!
-    const float world_rad = 0.92;
-    const float max_thick = 0.65;
+    // Tight world-space AO radius (0.85m) anchors tires & undercarriages onto dirt & infield grass
+    // while strict max_thick (0.48m) & 0.18 horizon bias eliminate dark halos/creases around haybale edges!
+    const float world_rad = 0.85;
+    const float max_thick = 0.48;
     const float px_rad = clamp((world_rad * 0.85 / max(z_center, 0.5)) / max(sun.surface.y, 1e-5), 3.0, 24.0);
     const float inv_rad = 1.0 / world_rad;
     float occ_sum = 0.0;
@@ -743,7 +743,7 @@ void compute_horizon_gtao_bent(int2 px, float3 rel_w, float3 N_world, float z_ce
                         const float len = length(v);
                         if (len > 0.015 && len < world_rad && dz_jump < max_thick) {
                             const float3 vn = v / len;
-                            const float h = dot(N_world, vn) - 0.14;
+                            const float h = dot(N_world, vn) - 0.18;
                             const float atten = saturate(1.0 - len * inv_rad);
                             const float thick_w = 1.0 - smoothstep(max_thick * 0.45, max_thick, dz_jump);
                             const float occ_s = saturate(h) * atten * atten * thick_w;
@@ -765,7 +765,7 @@ void compute_horizon_gtao_bent(int2 px, float3 rel_w, float3 N_world, float z_ce
                         const float len = length(v);
                         if (len > 0.015 && len < world_rad && dz_jump < max_thick) {
                             const float3 vn = v / len;
-                            const float h = dot(N_world, vn) - 0.14;
+                            const float h = dot(N_world, vn) - 0.18;
                             const float atten = saturate(1.0 - len * inv_rad);
                             const float thick_w = 1.0 - smoothstep(max_thick * 0.45, max_thick, dz_jump);
                             const float occ_s = saturate(h) * atten * atten * thick_w;
@@ -785,7 +785,7 @@ void compute_horizon_gtao_bent(int2 px, float3 rel_w, float3 N_world, float z_ce
         bent_acc += tang * 0.36;
     }
     const float dist_fade = 1.0 - smoothstep(34.0, 52.0, z_center);
-    out_occ = saturate((occ_sum / 4.0) * 1.95) * dist_fade;
+    out_occ = saturate((occ_sum / 4.0) * 1.55) * dist_fade;
     const float blen = length(bent_acc);
     out_bent = (blen > 1e-4) ? normalize(lerp(N_world, bent_acc / blen, dist_fade)) : N_world;
 }
@@ -1386,20 +1386,16 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
     }
 
     // Explicit Stadium Light-Bank Emissive Fixture (w_tag == -3.0 from ct.tex_emissive_lamp):
-    // Drives true HDR emissive (> 12.0 linear) at night so stadium light banks bloom cleanly through Karis + AgX
-    // instead of rendering as dark silhouettes!
-    if (gb_n.w < -2.5) {
-        if (!hdr_out) return float4(albedo_srgb, 1.0);
+    // Keep metal housings/towers dark under normal PBR shading and emit HDR radiance STRICTLY
+    // from blazing white bulb faces (peak > 0.80) so attached lights bloom without lighting up the whole structure!
+    const bool is_lamp_fixture = (gb_n.w < -2.5);
+    float3 lamp_emissive_add = float3(0.0, 0.0, 0.0);
+    if (is_lamp_fixture && hdr_out && day_flag < 0.5) {
+        const float peak = max(albedo_srgb.r, max(albedo_srgb.g, albedo_srgb.b));
         const float3 lin_em = srgb_to_linear(albedo_srgb);
-        if (day_flag < 0.5) {
-            const float peak = max(albedo_srgb.r, max(albedo_srgb.g, albedo_srgb.b));
-            const float3 warm_bulb = float3(1.12, 1.00, 0.82);
-            // Keep dark metal brackets dark while blazing bulb faces > 12.0 linear HDR for clean Karis + AgX bloom!
-            const float bulb_mask = smoothstep(0.32, 0.68, peak);
-            const float3 em_rad = lerp(lin_em * 1.15, max(lin_em, warm_bulb * 0.88) * 14.0, bulb_mask);
-            return float4(em_rad, 1.0);
-        }
-        return float4(lin_em, 1.0);
+        const float3 warm_bulb = float3(1.12, 1.00, 0.82);
+        const float bulb_mask = smoothstep(0.80, 0.95, peak);
+        lamp_emissive_add = max(lin_em, warm_bulb * 0.88) * (13.0 * bulb_mask);
     }
 
     // ------------------------------------------------------------------------
@@ -1418,7 +1414,7 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
         const float unbake_max = (daylight > 0.5) ?  1.55 :  1.22;
         const float unbake = pow(max(vlum, 0.28), unbake_exp);
         albedo = min(albedo * clamp(unbake, 0.85, unbake_max), float3(0.72, 0.72, 0.72));
-        baked_macro_ao = lerp(daylight > 0.5 ? 0.84 : 0.68, 1.0, smoothstep(0.28, 0.90, vlum));
+        baked_macro_ao = lerp(daylight > 0.5 ? 0.86 : 0.80, 1.0, smoothstep(0.28, 0.90, vlum));
     }
 
     const float3 diffuse_col = albedo * (1.0 - metallic);
@@ -1467,8 +1463,11 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
     // Ease daytime vehicle AO & lift shaded vertical car door/wheel bounce so shadowed driver-side panels
     // (#199, #271) stay richly readable while keeping dirt track shadow contrast untouched!
     const bool is_veh_dyn = (gb_n.w < -0.5 && gb_n.w > -2.5);
-    const float ao_str = (daylight > 0.5) ? (is_veh_dyn ? 0.66 : 0.86) : 0.93;
-    const float ao_vis = saturate(1.0 - gtao_occ * ao_str) * baked_macro_ao * micro_ao;
+    const bool is_fibrous_hay = (is_prelit_surf && roughness > 0.90 && metallic < 0.05);
+    const float ao_str = (daylight > 0.5)
+        ? (is_veh_dyn ? 0.66 : (is_fibrous_hay ? 0.58 : 0.82))
+        : (is_veh_dyn ? 0.68 : (is_fibrous_hay ? 0.54 : 0.74));
+    const float ao_vis = saturate(1.0 - gtao_occ * ao_str) * baked_macro_ao * (is_fibrous_hay ? lerp(0.84, 1.0, micro_ao) : micro_ao);
     const float3 mb_ao = multi_bounce_ao(ao_vis, saturate(albedo));
 
     const float veh_fill_lift = (daylight > 0.5 && is_veh_dyn) ? 1.42 : 1.0;
@@ -1548,7 +1547,9 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
 
             // Shadow frustum direction matches shadow map exact direction (zero terminator mismatch!)
             const float3 L_tw = -tw.axis_z.xyz;
-            const float ndl_tw = saturate(dot(N, L_tw));
+            const float ndl_raw = dot(N, L_tw);
+            // Gentle fibrous straw wrap-diffuse on haybales prevents shaded vertical bale faces from crushing to black!
+            const float ndl_tw = is_fibrous_hay ? saturate((ndl_raw + 0.24) / 1.24) : saturate(ndl_raw);
             if (ndl_tw <= 0.0) continue;
 
             // Soft distance floor prevents outer concrete walls right below a tower from blowing out pure white,
@@ -1623,7 +1624,7 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
     }
 
     // Layer 7 Contract Rule 1: Output TRUE UNCLAMPED LINEAR HDR RADIANCE into R16G16B16A16_FLOAT!
-    const float3 final_lin = max((indirect_diff + indirect_spec + direct_diff + direct_spec) * gi_comp.sun_col_exp.w, 0.0);
+    const float3 final_lin = max((indirect_diff + indirect_spec + direct_diff + direct_spec) * gi_comp.sun_col_exp.w + lamp_emissive_add, 0.0);
     // Debug Mode 10 (dbg_pbr_missing): tint every 3D draw hitting PBR fallback bright magenta!
     if (sun.surface.z >= 9.5 && sun.surface.z < 10.5) {
         const float3 dbg_srgb = soft_hdr_to_srgb(final_lin);

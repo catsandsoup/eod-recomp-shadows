@@ -490,9 +490,16 @@ struct Renderer {
         std::vector<std::unique_ptr<Texture>> textures;
         std::vector<uint8_t> tex_additive;
         std::vector<uint8_t> tex_skyline_cutout;
+        std::vector<uint8_t> tex_sky_wire;
         std::vector<uint8_t> tex_fake_shadow;
         std::vector<uint8_t> tex_non_caster;
         std::vector<uint8_t> tex_emissive_lamp;
+        struct DeferredCookedPass {
+            double vp_cx[4]{}, vp_cy[4]{}, vp_cz[4]{}, vp_cw[4]{};
+            int32_t sx0 = 0, sy0 = 0, sx1 = 0, sy1 = 0;
+            uint32_t pipe_add = 0, pipe_blend = 0;
+            std::vector<CookedDraw> draws;
+        } deferred_hdr;
         std::unique_ptr<plume::RenderBuffer> grass_vb;
         uint32_t grass_count = 0;
         float ground_rgb[3] = {0.26f, 0.21f, 0.16f};
@@ -5039,9 +5046,10 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
         list.barriers(graphics, &gr_out, 1);
     }
 
-    // ---- PASS 2C: DEFERRED PASS_PARTICLE & PASS_FLARE DIRECTLY INTO LINEAR HDR (WITH DEPTH TEST!) ----
+    // ---- PASS 2C: DEFERRED PASS_PARTICLE & PASS_FLARE + COOKED ADDITIVE LIGHTS / SKY WIRES INTO LINEAR HDR ----
     uint32_t hdr_fx_draws = 0;
-    if (!g_r.deferred_fx.empty() && g_r.scene_hdr.layout() && (eff_mode == 0 || eff_mode == 8 || eff_mode == 9)) {
+    const bool have_cooked_hdr_draws = !g_r.cooked_track.deferred_hdr.draws.empty() && g_r.cooked_track.vb && g_r.cooked_track.ib && g_r.cooked_track.world;
+    if ((!g_r.deferred_fx.empty() || have_cooked_hdr_draws) && g_r.scene_hdr.layout() && (eff_mode == 0 || eff_mode == 8 || eff_mode == 9)) {
         // Ensure any freshly queued particle/flare meshes & textures are uploaded before binding!
         for (const auto &dfx : g_r.deferred_fx) {
             if (dfx.item.mesh && !dfx.item.mesh->buf && dfx.item.mesh->cpu)
@@ -5190,6 +5198,55 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
             list.setGraphicsPushConstants(0, &fpc, 0, sizeof fpc);
             list.drawIndexedInstanced(uint32_t(it.mesh->cpu->indices.size()), 1, 0, 0, 0);
             ++hdr_fx_draws;
+        }
+        // Also draw deferred cooked world additive bridge/lamp glow quads (glare.tex, lt-1.tex) and
+        // sky-crossing translucent powerlines (pline1.tex) AFTER Opaque PBR Composite so they render
+        // cleanly over the procedural sky with depth test against foreground geometry and soft HDR bloom!
+        if (have_cooked_hdr_draws) {
+            auto &ct = g_r.cooked_track;
+            auto &dh = ct.deferred_hdr;
+            const auto *world = ct.world;
+            const RenderVertexBufferView vbv(ct.vb->at(0), ct.vb_bytes);
+            const RenderInputSlot slot(0, sizeof(Vertex));
+            list.setVertexBuffers(0, &vbv, 1, &slot);
+            const RenderIndexBufferView ibv(ct.ib->at(0), ct.ib_bytes, RenderFormat::R32_UINT);
+            list.setIndexBuffer(&ibv);
+            list.setScissors(RenderRect(dh.sx0, dh.sy0, dh.sx1, dh.sy1));
+            for (const auto &d : dh.draws) {
+                const bool is_add_draw = (d.pipe_key == dh.pipe_add);
+                RenderPipeline *fp = g_r.scene_hdr.pipeline(d.pipe_key);
+                if (!fp || !static_cast<VulkanGraphicsPipeline *>(fp)->vk) continue;
+                Texture *ft = (d.tex_idx < ct.textures.size() && ct.textures[d.tex_idx]) ? ct.textures[d.tex_idx].get() : &g_r.white;
+                RenderDescriptorSet *fds = texture_set(ft, 8);
+                if (!fds || !static_cast<VulkanDescriptorSet *>(fds)->vk) continue;
+                if (fp != bound_fx_pipe) { list.setPipeline(fp); bound_fx_pipe = fp; }
+                if (fds != bound_fx_ds) { list.setGraphicsDescriptorSet(fds, 0); bound_fx_ds = fds; }
+                const float *M = world->world_matrices[d.obj_idx].m;
+                PushConstants fpc{};
+                for (int c = 0; c < 4; ++c) {
+                    const float *col = M + c * 4;
+                    const double c0 = col[0], c1 = col[1], c2 = col[2], c3 = col[3];
+                    fpc.cx[c] = float(dh.vp_cx[0] * c0 + dh.vp_cx[1] * c1 + dh.vp_cx[2] * c2 + dh.vp_cx[3] * c3);
+                    fpc.cy[c] = float(dh.vp_cy[0] * c0 + dh.vp_cy[1] * c1 + dh.vp_cy[2] * c2 + dh.vp_cy[3] * c3);
+                    fpc.cz[c] = float(dh.vp_cz[0] * c0 + dh.vp_cz[1] * c1 + dh.vp_cz[2] * c2 + dh.vp_cz[3] * c3);
+                    fpc.cw[c] = float(dh.vp_cw[0] * c0 + dh.vp_cw[1] * c1 + dh.vp_cw[2] * c2 + dh.vp_cw[3] * c3);
+                }
+                fpc.mode[0] = d.mode_x;
+                fpc.mode[1] = d.mode_y;
+                fpc.mode[2] = 0u;
+                fpc.mode[3] = 0u;
+                fpc.light[0] = 1.0f;
+                fpc.light[1] = 1.0f;
+                fpc.light[2] = 1.0f;
+                // Bridge/lamp additive bulbs bloom softly at night without giant white squares;
+                // translucent sky powerlines (pline1.tex) preserve subtle crisp wire contrast.
+                fpc.light[3] = is_add_draw ? (is_day ? 1.5f : 3.6f) : (is_day ? 1.0f : 0.72f);
+                const auto &part = world->mesh_parts[d.part_idx];
+                list.setGraphicsPushConstants(0, &fpc, 0, sizeof fpc);
+                list.drawIndexedInstanced(part.index_count, 1, part.first_index, int32_t(part.base_vertex), 0);
+                ++hdr_fx_draws;
+            }
+            dh.draws.clear();
         }
         list.setFramebuffer(nullptr);
         g_r.deferred_fx = std::move(remaining_fx);
@@ -9211,9 +9268,11 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
     ct.textures.clear();
     ct.tex_additive.clear();
     ct.tex_skyline_cutout.clear();
+    ct.tex_sky_wire.clear();
     ct.tex_fake_shadow.clear();
     ct.tex_non_caster.clear();
     ct.tex_emissive_lamp.clear();
+    ct.deferred_hdr.draws.clear();
     if (ct.grass_vb) {
         Trash tr{g_r.vb};
         tr.buf = std::move(ct.grass_vb);
@@ -9302,6 +9361,7 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
     ct.textures.resize(textures.size());
     ct.tex_additive.assign(textures.size(), 0u);
     ct.tex_skyline_cutout.assign(textures.size(), 0u);
+    ct.tex_sky_wire.assign(textures.size(), 0u);
     ct.tex_fake_shadow.assign(textures.size(), 0u);
     ct.tex_non_caster.assign(textures.size(), 0u);
     ct.tex_emissive_lamp.assign(textures.size(), 0u);
@@ -9372,13 +9432,20 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
     for (size_t i = 0; i < textures.size(); ++i) {
         const auto &td = textures[i];
         bool strip_skyline_bg = false;
+        bool radial_glow_mask = false;
         {
             std::string_view sv = room ? std::string_view{} : world->str(td.name);
             std::string low;
             low.reserve(sv.size());
             for (unsigned char c : sv) low.push_back(char(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c));
-            strip_skyline_bg = (!room && (low == "skylin2.tex" || low == "skylblur.tex"));
-            if (strip_skyline_bg || (!room && low == "skyline.tex")) ct.tex_skyline_cutout[i] = 1u;
+            // Only skylblur.tex has pure-black sky along top rows (y=0..44); skylin2.tex is a solid
+            // city horizon wall (0% sky at top, dark building/river base at bottom). Keep skylin2 100% solid
+            // and flood-fill ONLY the top sky region of skylblur.tex so zero blue gaps ever appear above walls!
+            strip_skyline_bg = (!room && low == "skylblur.tex");
+            if (!room && (low == "skylin2.tex" || low == "skylblur.tex" || low == "skyline.tex"))
+                ct.tex_skyline_cutout[i] = 1u;
+            if (!room && (low == "pline1.tex" || low == "pline1.tm0" || low == "electwir.tex" || low == "electwir.tm0"))
+                ct.tex_sky_wire[i] = 1u;
             const auto &gs = tgeom[i];
             const double avg_ny = (gs.tris > 0) ? (gs.sum_abs_ny / double(gs.tris)) : 0.0;
             const bool is_flat_ground_sheet = (!room && gs.tris >= 16u && avg_ny > 0.85 && gs.y_max < 15.0f);
@@ -9401,13 +9468,19 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
             const bool is_add = (!ct.tex_fake_shadow[i]) &&
                                 (low.find("flare") != std::string::npos ||
                                  low.find("glow") != std::string::npos ||
-                                 // Light on solid black in the disc's tracks (bridge stars, lamps, lens spots).
-                                 // Skyline cards (skylin2/skylblur/skyline) render as depth-writing cutout instead
-                                 // so comp_scene_depth > 1e-5 and ps_sun_composite preserves them over the night sky.
+                                 // Additive black-background glow billboards (bridge cable stars, lamps, lens spots).
+                                 // Deferred to PASS 2C in linear HDR — NEVER written as opaque squares into the G-buffer!
                                  low == "glare.tex" || low == "lt-1.tex" || low == "redlight.tex" ||
                                  low == "ma-blit3.tex" || low == "lensf.tex" || low == "lensf2.tex");
-            if (is_add) ct.tex_additive[i] = 1u;
-            const bool is_sky = (surf == "sky" || surf == "backdrop" ||
+            if (is_add) {
+                ct.tex_additive[i] = 1u;
+                radial_glow_mask = (low == "glare.tex" || low == "lt-1.tex" || low == "redlight.tex" || low == "ma-blit3.tex");
+            }
+            // Real 3D bridge towers/cables (bridge2.tex, bridge.tex) must enter PBR lighting at night
+            // instead of bypassing the G-buffer as unlit bright daylight backdrops!
+            const bool is_bridge_struct = (low.find("bridge") != std::string_view::npos);
+            const bool is_sky = (!is_bridge_struct) &&
+                                (surf == "sky" || surf == "backdrop" ||
                                  low.find("sky") != std::string_view::npos ||
                                  low.find("cloud") != std::string_view::npos ||
                                  low.find("horizon") != std::string_view::npos ||
@@ -9416,17 +9489,17 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
                                              surf == "wood" || surf == "dirt" || surf == "grass_ground" ||
                                              surf == "asphalt" || surf == "sign_decal" || surf == "rubber" ||
                                              surf == "car_paint" || surf == "brick" || surf == "rock");
-            // Geometrically validated HDR stadium floodlight bulb banks ONLY:
-            // Strictly excludes horizontal ground meshes (avg_ny >= 0.72), huge structural meshes (tris >= 900),
-            // structural surfaces (concrete/wood/metal/dirt), and metal poles!
-            const bool is_lamp_fixture = (!is_sky && !ct.tex_fake_shadow[i] && !is_structural_surf &&
+            // Geometrically validated solid/cutout HDR stadium floodlight bulb banks ONLY:
+            // Strictly excludes additive glow quads (!is_add), electrical boxes (electric.tex),
+            // horizontal ground sheets, huge structural meshes, and metal poles!
+            const bool is_lamp_fixture = (!is_sky && !is_add && !ct.tex_fake_shadow[i] && !is_structural_surf &&
                                           avg_ny < 0.72 && gs.tris < 900u &&
                                           low != "in-lite.tex" && low != "lit2.tex" && low != "stand3.tex" &&
                                           low != "ride3.tex" && low != "chair2.tex" && low != "fade.tex" &&
+                                          low != "electric.tex" &&
                                           low.find("pole") == std::string_view::npos &&
                                           (surf == "emissive_light" || low == "lamp.tex" || low == "twrlite1.tex" ||
-                                           low == "litefl2.tex" || low == "ma-blit3.tex" || low == "an-flt03.tex" ||
-                                           low == "glare.tex" || low == "lt-1.tex" || low == "redlight.tex" ||
+                                           low == "litefl2.tex" || low == "an-flt03.tex" ||
                                            low == "clight.tex" || low == "clight2.tex" || low == "neonred.tex"));
             if (is_lamp_fixture) ct.tex_emissive_lamp[i] = 1u;
             // Zero blind "lite"/"light" substring exclusions: solid poles (dd-light, lpole4, in-lite) remain solid casters!
@@ -9472,24 +9545,77 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
             if (src_off + mip_bytes > texels.size()) break;
             const uint8_t *src = reinterpret_cast<const uint8_t *>(texels.data()) + src_off;
             uint8_t *out = dst + t->offset[l];
+            std::vector<uint8_t> top_sky_mask;
+            if (strip_skyline_bg) {
+                // Top-row-only BFS flood-fill through dark sky pixels (pk <= 18):
+                // Strips ONLY the black sky above the skyscraper rooflines, keeping dark building walls
+                // and the dark lower horizon behind stadium walls 100% opaque (ZERO blue sky gaps!).
+                top_sky_mask.assign(size_t(lw) * lh, 0u);
+                std::vector<uint32_t> q;
+                q.reserve(size_t(lw) * lh / 2u + 8u);
+                for (uint32_t x = 0; x < lw; ++x) {
+                    const uint8_t pk = std::max({src[x * 4u + 0u], src[x * 4u + 1u], src[x * 4u + 2u]});
+                    if (pk <= 18u) {
+                        top_sky_mask[x] = 1u;
+                        q.push_back(x);
+                    }
+                }
+                for (size_t qi = 0; qi < q.size(); ++qi) {
+                    const uint32_t idx = q[qi];
+                    const uint32_t x = idx % lw;
+                    const uint32_t y = idx / lw;
+                    const int dx4[4] = {-1, 1, 0, 0};
+                    const int dy4[4] = {0, 0, -1, 1};
+                    for (int k = 0; k < 4; ++k) {
+                        const int nx = int(x) + dx4[k];
+                        const int ny = int(y) + dy4[k];
+                        if (nx < 0 || nx >= int(lw) || ny < 0 || ny >= int(lh)) continue;
+                        const uint32_t ni = uint32_t(ny) * lw + uint32_t(nx);
+                        if (top_sky_mask[ni]) continue;
+                        const uint8_t pk = std::max({src[ni * 4u + 0u], src[ni * 4u + 1u], src[ni * 4u + 2u]});
+                        if (pk <= 18u) {
+                            top_sky_mask[ni] = 1u;
+                            q.push_back(ni);
+                        }
+                    }
+                }
+            }
             for (uint32_t y = 0; y < lh; ++y) {
                 uint8_t *drow = out + size_t(y) * dst_row;
                 const uint8_t *srow = src + size_t(y) * src_row;
                 if (strip_skyline_bg) {
                     for (uint32_t x = 0; x < lw; ++x) {
-                        const uint8_t r = srow[x * 4 + 0], g = srow[x * 4 + 1], b = srow[x * 4 + 2];
-                        const uint8_t pk = std::max({r, g, b});
-                        if (pk <= 12u) {
+                        const size_t pi = size_t(y) * lw + x;
+                        if (top_sky_mask[pi]) {
                             drow[x * 4 + 0] = 0u;
                             drow[x * 4 + 1] = 0u;
                             drow[x * 4 + 2] = 0u;
                             drow[x * 4 + 3] = 0u;
                         } else {
-                            drow[x * 4 + 0] = (r > 10u) ? uint8_t(r - 10u) : 0u;
-                            drow[x * 4 + 1] = (g > 10u) ? uint8_t(g - 10u) : 0u;
-                            drow[x * 4 + 2] = (b > 12u) ? uint8_t(b - 12u) : 0u;
-                            drow[x * 4 + 3] = uint8_t(std::min<uint32_t>(255u, uint32_t(pk) * 8u));
+                            drow[x * 4 + 0] = srow[x * 4 + 0];
+                            drow[x * 4 + 1] = srow[x * 4 + 1];
+                            drow[x * 4 + 2] = srow[x * 4 + 2];
+                            drow[x * 4 + 3] = 255u;
                         }
+                    }
+                } else if (radial_glow_mask) {
+                    // Radial circular falloff + squared-luminance black clamp on additive bulb sprites
+                    // (glare.tex, lt-1.tex) so quad edges are strictly 0,0,0 -> crisp round bulbs, zero squares!
+                    const float fy = ((float(y) + 0.5f) / float(lh)) * 2.0f - 1.0f;
+                    for (uint32_t x = 0; x < lw; ++x) {
+                        const float fx = ((float(x) + 0.5f) / float(lw)) * 2.0f - 1.0f;
+                        const float r = std::sqrt(fx * fx + fy * fy);
+                        const float t = std::clamp((0.92f - r) / 0.62f, 0.0f, 1.0f);
+                        const float rmask = t * t * (3.0f - 2.0f * t);
+                        const float sr = std::max(0.0f, float(srow[x * 4 + 0]) - 10.0f) / 245.0f;
+                        const float sg = std::max(0.0f, float(srow[x * 4 + 1]) - 10.0f) / 245.0f;
+                        const float sb = std::max(0.0f, float(srow[x * 4 + 2]) - 10.0f) / 245.0f;
+                        const float pk = std::max({sr, sg, sb});
+                        const float gain = rmask * rmask * std::clamp(pk * 1.15f, 0.0f, 1.0f);
+                        drow[x * 4 + 0] = uint8_t(std::clamp(sr * gain * 255.0f, 0.0f, 255.0f));
+                        drow[x * 4 + 1] = uint8_t(std::clamp(sg * gain * 255.0f, 0.0f, 255.0f));
+                        drow[x * 4 + 2] = uint8_t(std::clamp(sb * gain * 255.0f, 0.0f, 255.0f));
+                        drow[x * 4 + 3] = 255u;
                     }
                 } else {
                     std::memcpy(drow, srow, src_row);
@@ -9917,6 +10043,38 @@ void draw_cooked_world(const WorldSubmission &cmd) {
         // Opaque/cutout pass: sort by (pipe_key, tex_idx) to minimize state switches.
         // Blend/decal/add pass: preserve submission order so coplanar track layers & decals
         // composite in deterministic painter's order under GREATER_EQUAL.
+        if (!room && !blend_pass) {
+            ct.deferred_hdr.draws.clear();
+        }
+        // Defer cooked additive lights (glare.tex, lt-1.tex) and sky-crossing translucent powerlines (pline1.tex)
+        // into PASS 2C (linear HDR, after Opaque PBR Composite) when decoupled GI is active, so they composite
+        // cleanly over the procedural sky instead of being overwritten at depth == 0!
+        const bool gi_defer_hdr = (!room && decoupled_gi_active());
+        if (gi_defer_hdr) {
+            std::vector<Renderer::CookedDraw> kept;
+            kept.reserve(ct.draws.size());
+            for (const auto &d : ct.draws) {
+                const bool defer_add = (d.pipe_key == pipe_add);
+                const bool defer_wire = (d.pipe_key == pipe_blend && d.tex_idx < ct.tex_sky_wire.size() && ct.tex_sky_wire[d.tex_idx]);
+                if (defer_add || defer_wire) {
+                    if (ct.deferred_hdr.draws.empty()) {
+                        std::copy_n(vp_cx, 4, ct.deferred_hdr.vp_cx);
+                        std::copy_n(vp_cy, 4, ct.deferred_hdr.vp_cy);
+                        std::copy_n(vp_cz, 4, ct.deferred_hdr.vp_cz);
+                        std::copy_n(vp_cw, 4, ct.deferred_hdr.vp_cw);
+                        ct.deferred_hdr.sx0 = sx0; ct.deferred_hdr.sy0 = sy0;
+                        ct.deferred_hdr.sx1 = sx1; ct.deferred_hdr.sy1 = sy1;
+                        ct.deferred_hdr.pipe_add = pipe_add;
+                        ct.deferred_hdr.pipe_blend = pipe_blend;
+                    }
+                    ct.deferred_hdr.draws.push_back(d);
+                } else {
+                    kept.push_back(d);
+                }
+            }
+            ct.draws.swap(kept);
+        }
+
         if (!blend_pass) {
             // Added light goes last: it writes no depth, so solid parts behind it would paint over it.
             std::sort(ct.draws.begin(), ct.draws.end(), [pipe_add](const Renderer::CookedDraw &a, const Renderer::CookedDraw &b) {

@@ -97,24 +97,34 @@ void classify_and_avg(DecodedTexture &out) {
     if (!npx) return;
     uint64_t sr = 0, sg = 0, sb = 0, cnt = 0;
     uint8_t min_a = 255;
+    size_t solid_cnt = 0;
+    size_t mid_cnt = 0;
     bool any_trans = false;
-    bool any_partial = false;
     for (size_t i = 0; i < npx; ++i) {
         const uint8_t r = out.rgba[i * 4 + 0];
         const uint8_t g = out.rgba[i * 4 + 1];
         const uint8_t b = out.rgba[i * 4 + 2];
         const uint8_t a = out.rgba[i * 4 + 3];
         if (a < min_a) min_a = a;
-        if (a < 240) {
+        if (a >= 240) {
+            ++solid_cnt;
+        } else {
             any_trans = true;
-            if (a > 12) any_partial = true;
+            if (a > 12) ++mid_cnt;
         }
         if (a >= 16) {
             sr += r; sg += g; sb += b; ++cnt;
         }
     }
-    if (min_a >= 240 || !any_trans) out.alpha_kind = "opaque";
-    else out.alpha_kind = any_partial ? "blend" : "cutout";
+    if (min_a >= 240 || !any_trans) {
+        out.alpha_kind = "opaque";
+    } else if (mid_cnt == 0 || (solid_cnt * 100u >= npx * 50u && mid_cnt * 100u <= npx * 15u)) {
+        // Solid-core cutout textures with a narrow anti-aliased fringe (e.g. haybales bale01/bale02,
+        // foliage cards, signs) belong in opaque/cutout G-buffer + shadow passes, not unlit blend!
+        out.alpha_kind = "cutout";
+    } else {
+        out.alpha_kind = "blend";
+    }
     if (cnt > 0) {
         out.average_rgb = {
             static_cast<uint8_t>(sr / cnt),
@@ -124,15 +134,25 @@ void classify_and_avg(DecodedTexture &out) {
     }
 }
 
-// Spread opaque (a > 0) neighbor RGB into alpha == 0 pixels without altering alpha.
-// Eliminates PS2 CLUT chroma-key (e.g. magenta 255,0,255) bleeding across cutout edges.
+// Spread solid neighbor RGB into alpha == 0 (and dark matte-keyed alpha < 64) pixels without altering alpha.
+// Eliminates both PS2 CLUT magenta chroma-key AND black-matte bilinear outlines on cutout edges (e.g. haybales).
 void dilate_zero_alpha_rgb(std::vector<uint8_t> &rgba, uint32_t w, uint32_t h, int passes = 8) {
     if (!w || !h || rgba.size() < size_t(w) * size_t(h) * 4u) return;
     const size_t n = size_t(w) * size_t(h);
+    size_t strong_cnt = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (rgba[i * 4u + 3u] >= 128) ++strong_cnt;
+    }
+    const bool has_solid_core = (strong_cnt * 100u >= n * 10u);
     std::vector<uint8_t> valid(n, 0);
     size_t missing = 0;
     for (size_t i = 0; i < n; ++i) {
-        if (rgba[i * 4u + 3u] > 0) valid[i] = 1;
+        const uint8_t r = rgba[i * 4u + 0u];
+        const uint8_t g = rgba[i * 4u + 1u];
+        const uint8_t b = rgba[i * 4u + 2u];
+        const uint8_t a = rgba[i * 4u + 3u];
+        const bool dark_fringe = has_solid_core && a < 64 && std::max({r, g, b}) < 28;
+        if (a > 0 && !dark_fringe) valid[i] = 1;
         else ++missing;
     }
     if (missing == 0 || missing == n) return;

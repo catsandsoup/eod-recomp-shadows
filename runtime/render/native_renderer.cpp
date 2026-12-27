@@ -3104,8 +3104,9 @@ struct GiShadowConstants {
     float hdri_meta[4];
     float hdri_hor[4];
     float hdri_sh9[9][4];
+    float ssr_vp[4][4];
 };
-static_assert(sizeof(GiShadowConstants) == 1008, "GI+shadow+HDRI UBO layout");
+static_assert(sizeof(GiShadowConstants) == 1072, "GI+shadow+HDRI+SSR UBO layout");
 
 // Phase 2: GPU-Instanced 3D Infield & Trackside Grass (1 draw call, live 12-car flattening!)
 struct GrassInstance {
@@ -4784,6 +4785,13 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
         std::memset(ubo.hdri_sh9, 0, sizeof ubo.hdri_sh9);
     }
 
+    // Phase 3B: Exact Reversed-Z world->clip matrix for Roughness-Aware Screen-Space Reflections!
+    {
+        const double ws_ssr = camera.w_scale > 0 ? double(camera.w_scale) : 1.0;
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c) ubo.ssr_vp[r][c] = float(clip[r][c] * ws_ssr);
+    }
+
     if (void *dst = maps.night_ubo->map()) {
         std::memcpy(dst, &ubo, sizeof ubo);
         maps.night_ubo->unmap();
@@ -4996,25 +5004,81 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
                 fpc.cz[c] = is_sky_card ? 0.0f : float(it.a[2][c] * it.zscale * ws_fx);
                 fpc.cw[c] = float(it.a[3][c] * ws_fx);
             }
-            // Explicit physical HDR radiance gain by pass tag & blend mode (zero SDR threshold cheating!):
-            //   PASS_SKY horizon cards (city3, treew4, horiz, dark-1): 1.0 (day) / 0.72 (night)
-            //   PASS_FLARE (stadium/bridge/sun flares): 3.2 (day) / 4.8 (night) -> true HDR > 1.0!
-            //   PASS_PARTICLE additive (sparks/fire/flames): 2.4 (day) / 3.4 (night) -> true HDR > 1.0!
-            //   PASS_PARTICLE alpha-blended (dust/smoke): 1.0 (day) / 0.24 (night) -> grounded night dust!
+            // Phase 3A: Volumetric Lit Dust & Smoke + True HDR Emissive Flares/Sparks!
             const uint32_t bmode = fkey & 15u;
             const bool is_gen = (fkey & K_GENERIC) != 0;
             const bool is_add = is_gen ? (((fkey >> 18) & 3u) == 1u && ((fkey >> 20) & 3u) == 0u)
                                        : (bmode == B_ADD || bmode == B_DST_ADD);
-            float hdr_gain = is_day ? 1.0f : 0.24f;
             if (is_sky_card) {
-                hdr_gain = is_day ? 1.0f : 0.72f;
+                fpc.light[3] = is_day ? 1.0f : 0.72f;
             } else if (it.p.pass_tag == RenderPassTag::PASS_FLARE) {
-                // True HDR emissive (> 10.0 at night) so stadium floodlight flares bloom cleanly through Karis + AgX!
-                hdr_gain = is_day ? 3.2f : 13.5f;
+                fpc.light[3] = is_day ? 3.2f : 13.5f;
             } else if (is_add) {
-                hdr_gain = is_day ? 2.4f : 4.2f;
+                fpc.light[3] = is_day ? 2.4f : 4.2f;
+            } else {
+                // Alpha-blended PASS_PARTICLE (dust clouds, tire smoke, roostertails):
+                // Evaluate real volumetric world-space lighting (daytime sun + Henyey-Greenstein backlit
+                // amber scattering; nighttime 4-tower stadium floodlight pools + live fire/exhaust lights)!
+                const float *M = it.p.model;
+                const float px = M[12], py = M[13], pz = M[14];
+                const float dx = px - float(origin[0]), dy = py - float(origin[1]), dz = pz - float(origin[2]);
+                const float dlen = std::sqrt(dx * dx + dy * dy + dz * dz);
+                const float vx = (dlen > 1e-3f) ? (dx / dlen) : 0.0f;
+                const float vy = (dlen > 1e-3f) ? (dy / dlen) : 0.0f;
+                const float vz = (dlen > 1e-3f) ? (dz / dlen) : 1.0f;
+                float lr = 0.0f, lg = 0.0f, lb = 0.0f;
+                if (is_day) {
+                    const float cos_s = std::max(0.0f, vx * ubo.sun_dir_int[0] + vy * ubo.sun_dir_int[1] + vz * ubo.sun_dir_int[2]);
+                    const float hg = std::pow(cos_s, 3.5f) * (1.0f - overcast_t * 0.75f);
+                    const float sun_w = 0.56f * (1.0f - overcast_t * 0.45f) + 0.82f * hg;
+                    const float sky_w = 0.44f + 0.30f * overcast_t;
+                    lr = (ubo.sky_hor_fog[0] * sky_w + ubo.sun_col_exp[0] * sun_w * 1.06f) * ubo.sun_col_exp[3];
+                    lg = (ubo.sky_hor_fog[1] * sky_w + ubo.sun_col_exp[1] * sun_w * 0.98f) * ubo.sun_col_exp[3];
+                    lb = (ubo.sky_hor_fog[2] * sky_w + ubo.sun_col_exp[2] * sun_w * 0.84f) * ubo.sun_col_exp[3];
+                } else {
+                    // Cool dark night sky floor (ZERO glowing 2004 brown dust clouds in unlit dark pockets!)
+                    lr = ubo.sky_top_amb[0] * 1.45f + 0.045f;
+                    lg = ubo.sky_top_amb[1] * 1.45f + 0.055f;
+                    lb = ubo.sky_top_amb[2] * 1.45f + 0.080f;
+                    // Real 4-tower stadium floodlight pools illuminate dust kicked up under light poles!
+                    for (size_t ti = 0; ti < night_towers.size() && ti < 4u; ++ti) {
+                        const auto &tw = ubo.towers[ti];
+                        const float tx = tw.pos_r[0] - px, ty = tw.pos_r[1] - py, tz = tw.pos_r[2] - pz;
+                        const float td2 = tx * tx + ty * ty + tz * tz;
+                        const float tdist = std::sqrt(std::max(td2, 1.0f));
+                        const float dsoft = std::sqrt(td2 + 14.0f * 14.0f);
+                        const float rnorm = dsoft / std::max(tw.pos_r[3], 24.0f);
+                        const float invsq = 1.0f / (1.0f + rnorm * rnorm * 1.85f);
+                        const float ly = ty / tdist;
+                        const float cone = std::clamp((ly - 0.06f) / 0.36f, 0.0f, 1.0f);
+                        const float atten = invsq * (0.08f + 0.92f * cone) * tw.col_i[3] * 0.14f;
+                        lr += tw.col_i[0] * atten;
+                        lg += tw.col_i[1] * atten;
+                        lb += tw.col_i[2] * atten;
+                    }
+                    // Live dynamic fire/exhaust/beacon lights illuminate nearby smoke plumes!
+                    for (uint32_t di = 0; di < n_dyn && di < 8u; ++di) {
+                        const auto &dl = ubo.dyn_lights[di];
+                        const float fx = dl.pos_r[0] - px, fy = dl.pos_r[1] - py, fz = dl.pos_r[2] - pz;
+                        const float fd2 = fx * fx + fy * fy + fz * fz;
+                        const float fr = std::max(dl.pos_r[3], 1.0f);
+                        if (fd2 < fr * fr) {
+                            const float w = 1.0f - fd2 / (fr * fr);
+                            const float atten = (w * w / (1.0f + fd2 * 0.25f)) * dl.col_i[3] * 0.45f;
+                            lr += dl.col_i[0] * atten;
+                            lg += dl.col_i[1] * atten;
+                            lb += dl.col_i[2] * atten;
+                        }
+                    }
+                    lr *= ubo.sun_col_exp[3];
+                    lg *= ubo.sun_col_exp[3];
+                    lb *= ubo.sun_col_exp[3];
+                }
+                fpc.light[0] = std::clamp(lr, 0.06f, 3.5f);
+                fpc.light[1] = std::clamp(lg, 0.06f, 3.5f);
+                fpc.light[2] = std::clamp(lb, 0.06f, 3.5f);
+                fpc.light[3] = -1.0f; // Sentinel: RGB volumetric particle tint in ps_hdr_fx!
             }
-            fpc.light[3] = hdr_gain;
 
             if (fp != bound_fx_pipe) { list.setPipeline(fp); bound_fx_pipe = fp; }
             if (fds != bound_fx_ds) { list.setGraphicsDescriptorSet(fds, 0); bound_fx_ds = fds; }

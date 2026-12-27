@@ -497,9 +497,14 @@ POut ps_hdr_fx(VOut i) {
     }
     const float3 srgb = saturate(rgb / 255.0);
     const float3 lin = (srgb <= 0.04045) ? (srgb / 12.92) : pow(max((srgb + 0.055) / 1.055, 0.0), 2.4);
-    const float hdr_gain = clamp(obj.light.w, 0.05, 16.0);
+    // Phase 3A: When obj.light.w < -0.5, obj.light.rgb carries the physical volumetric RGB lighting
+    // tint (daytime sun + Henyey-Greenstein backlit amber scatter; nighttime 4-tower floodlights + fire lights)!
+    // Otherwise obj.light.w carries the scalar HDR emissive gain (flares, sparks, flames, sky cards).
+    const float3 hdr_rgb = (obj.light.w < -0.5)
+        ? clamp(obj.light.rgb, float3(0.04, 0.04, 0.04), float3(16.0, 16.0, 16.0))
+        : float3(clamp(obj.light.w, 0.05, 16.0), clamp(obj.light.w, 0.05, 16.0), clamp(obj.light.w, 0.05, 16.0));
     POut o;
-    o.color = float4(lin * hdr_gain, a / 255.0);
+    o.color = float4(lin * hdr_rgb, a / 255.0);
     const float c = (m & M_CFIX) ? (float)(obj.mode.z & 0xFF) : a;
     o.factor = float4(0, 0, 0, saturate(c / 128.0));
     return o;

@@ -43,6 +43,7 @@ struct GiShadowUBO {
     float4 hdri_meta;     // x = yaw_rad, y = max_spec_mip, z = flags (1=active, 2=vis_sky, 4=proc_night), w = sky_exp
     float4 hdri_hor;      // rgb = procedural night horizon color, w = starfield intensity
     float4 hdri_sh9[9];   // Pre-convolved L2 Spherical Harmonics diffuse irradiance (9 x float3)
+    float4 ssr_vp[4];     // Phase 3B: Exact Reversed-Z world->clip matrix for Roughness-Aware SSR!
 };
 
 // Pass 2A Receiver bindings (set 0)
@@ -989,6 +990,95 @@ float3 sample_hdri_specular(float3 R_world, float rough) {
     return max(hdri_spec_tex.SampleLevel(hdri_smp, uv, mip).rgb, float3(0.0, 0.0, 0.0));
 }
 
+// Phase 3B: Roughness-Aware Hierarchical Screen-Space Reflections (SSR) with Binary Refinement
+// Traces neighboring cars, red fences, school bus panels & barriers in Reversed-Z scene_depth and
+// smoothly blends over our prefiltered FP16 HDRI specular cubemap fallback!
+float4 trace_ssr_reflection(float3 world_pos, float3 N, float3 R_world, float z_c, float eff_rough,
+                            float noise, int2 max_scene, float daylight) {
+    if (eff_rough >= 0.60 || z_c >= 42.0) return float4(0.0, 0.0, 0.0, 0.0);
+    // Avoid self-intersection rays pointing almost directly back into the camera
+    const float3 V = normalize(gi_comp.cam_pos_day.xyz - world_pos);
+    const float view_fade = 1.0 - smoothstep(0.65, 0.92, dot(R_world, V));
+    const float rough_fade = 1.0 - smoothstep(0.22, 0.60, eff_rough);
+    const float dist_fade = 1.0 - smoothstep(26.0, 42.0, z_c);
+    const float base_conf = view_fade * rough_fade * dist_fade;
+    if (base_conf <= 0.01) return float4(0.0, 0.0, 0.0, 0.0);
+
+    const float3 ray_org = world_pos + N * 0.055;
+    float t_prev = 0.0;
+    float t_cur = 0.0;
+    bool hit = false;
+    float2 hit_uv = float2(0.0, 0.0);
+
+    // 10 exponential screen-space ray steps (0.25m..11.5m) with IGN jitter (zero banding!)
+    [unroll]
+    for (int step_i = 0; step_i < 10; ++step_i) {
+        const float u = (float(step_i) + 0.35 + noise * 0.65) / 10.0;
+        t_cur = 0.22 + u * u * 11.5;
+        const float3 qw = ray_org + R_world * t_cur;
+        const float4 qc = float4(dot(gi_comp.ssr_vp[0], float4(qw, 1.0)),
+                                 dot(gi_comp.ssr_vp[1], float4(qw, 1.0)),
+                                 dot(gi_comp.ssr_vp[2], float4(qw, 1.0)),
+                                 dot(gi_comp.ssr_vp[3], float4(qw, 1.0)));
+        if (qc.w <= 0.05) break;
+        const float2 quv = (qc.xy / qc.w) * 0.5 + 0.5;
+        if (quv.x < 0.005 || quv.x > 0.995 || quv.y < 0.005 || quv.y > 0.995) break;
+
+        const float d_ray = qc.z / qc.w;
+        if (d_ray <= 1.0e-5) break;
+        const float z_ray = sun.ray_x.w / max(d_ray - sun.ray_y.w, 1e-7);
+
+        const int2 spx_q = clamp(int2(quv / sun.surface.xy), int2(0, 0), max_scene);
+        const float d_sc = comp_scene_depth.Load(int3(spx_q, 0));
+        if (d_sc > 1.0e-5) {
+            const float z_sc = sun.ray_x.w / max(d_sc - sun.ray_y.w, 1e-7);
+            const float dz = z_ray - z_sc;
+            const float step_len = max(t_cur - t_prev, 0.15);
+            const float max_thick = 0.45 + step_len * 0.55;
+            if (dz > 0.025 && dz < max_thick) {
+                hit = true;
+                hit_uv = quv;
+                break;
+            }
+        }
+        t_prev = t_cur;
+    }
+
+    if (!hit) return float4(0.0, 0.0, 0.0, 0.0);
+
+    // 2 binary refinement steps to lock exact silhouette pixel!
+    float lo = t_prev, hi = t_cur;
+    [unroll]
+    for (int bi = 0; bi < 2; ++bi) {
+        const float mid = 0.5 * (lo + hi);
+        const float3 qw = ray_org + R_world * mid;
+        const float4 qc = float4(dot(gi_comp.ssr_vp[0], float4(qw, 1.0)),
+                                 dot(gi_comp.ssr_vp[1], float4(qw, 1.0)),
+                                 dot(gi_comp.ssr_vp[2], float4(qw, 1.0)),
+                                 dot(gi_comp.ssr_vp[3], float4(qw, 1.0)));
+        if (qc.w > 0.05) {
+            const float2 quv = (qc.xy / qc.w) * 0.5 + 0.5;
+            const int2 spx_q = clamp(int2(quv / sun.surface.xy), int2(0, 0), max_scene);
+            const float d_sc = comp_scene_depth.Load(int3(spx_q, 0));
+            const float d_ray = qc.z / qc.w;
+            if (d_sc > 1.0e-5 && d_ray > 1.0e-5) {
+                const float z_sc = sun.ray_x.w / max(d_sc - sun.ray_y.w, 1e-7);
+                const float z_ray = sun.ray_x.w / max(d_ray - sun.ray_y.w, 1e-7);
+                if (z_ray > z_sc + 0.02) { hi = mid; hit_uv = quv; }
+                else { lo = mid; }
+            }
+        }
+    }
+
+    const float edge_d = min(min(hit_uv.x, 1.0 - hit_uv.x), min(hit_uv.y, 1.0 - hit_uv.y));
+    const float edge_fade = smoothstep(0.01, 0.11, edge_d);
+    const int2 hit_px = clamp(int2(hit_uv / sun.surface.xy), int2(0, 0), max_scene);
+    const float3 hit_alb = srgb_to_linear(albedo_copy.Load(int3(hit_px, 0)).rgb);
+    // Estimate linear reflected radiance matching current track's lighting regime (no bright night artifacts!)
+    const float3 hit_rad = hit_alb * (daylight > 0.5 ? 1.15 : 0.42);
+    return float4(hit_rad, saturate(base_conf * edge_fade * 0.78));
+}
+
 float hash31_star(float3 p) {
     p = frac(p * 0.1031);
     p += dot(p, p.yzx + 33.33);
@@ -1271,7 +1361,14 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
     const float alpha_raw = rough_base * rough_base;
     const float alpha = sqrt(clamp(alpha_raw * alpha_raw + kernel_r2, 0.0004, 0.9604));
     const float roughness = sqrt(alpha);
-    const float coat_rough = sqrt(clamp(0.24 * 0.24 + kernel_r2 * 0.85, 0.040, 0.78));
+    // Phase 3B: Dual-Lobe Clearcoat — sharper dielectric coat (0.16 rough) over weathered basecoat
+    // ONLY on cleaner intact car paint panels (gb_n.w == -2.0 && rough_base < 0.62 && non-metallic),
+    // strictly 0.0 on rust/soot/dust/buses (rough_base >= 0.65)!
+    const bool is_car_body = (gb_n.w < -1.5 && gb_n.w > -2.5);
+    const float coat_eff = is_car_body
+        ? max(clearcoat, smoothstep(0.62, 0.44, rough_base) * 0.24 * (1.0 - metallic))
+        : clearcoat;
+    const float coat_rough = sqrt(clamp(0.16 * 0.16 + kernel_r2 * 0.90, 0.025, 0.68));
     const float coat_alpha = coat_rough * coat_rough;
 
     // Debug Mode 5: PBR Roughness Audit (clamped perceptual roughness after Specular AA)
@@ -1379,24 +1476,36 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
     // Blend reflection vector toward bent normal (stronger on rough surfaces) so occluded crevices darken cleanly!
     const float3 N_refl = normalize(lerp(N, N_bent, lerp(0.35, 0.85, roughness)));
     const float3 R_ibl = reflect(-V, N_refl);
-    const float3 env_spec = hdri_active
+    float3 env_spec = hdri_active
         ? (sample_hdri_specular(R_ibl, roughness) * (daylight > 0.5 ? 0.78 : 1.35) * spec_sky_vis)
         : sample_pbr_env_ibl(R_ibl, roughness, sky_zen, sky_hor, grd_col,
                              L_sun, gi_comp.sun_col_exp.rgb, daylight, overcast_t, spec_sky_vis);
+
+    // Phase 3B: Roughness-Aware SSR for reflective vehicles/chrome/clearcoat, falling back cleanly to 4K HDRI IBL!
+    const float ssr_noise = ign_noise(position.xy);
+    const float ssr_rough = (coat_eff > 0.04) ? min(roughness, coat_rough + 0.12) : roughness;
+    float4 ssr_hit = float4(0.0, 0.0, 0.0, 0.0);
+    if (ssr_rough < 0.60 && z_c < 42.0 && spec_sky_vis > 0.02) {
+        ssr_hit = trace_ssr_reflection(world_pos, N, reflect(-V, N), z_c, ssr_rough, ssr_noise, max_scene, daylight);
+        env_spec = lerp(env_spec, ssr_hit.rgb, ssr_hit.a * (1.0 - smoothstep(0.25, 0.60, roughness)));
+    }
 
     // Hard-gated Specular Occlusion * spec_sky_vis (STRICTLY 0.0 fake sky reflections under Welch Bridge!)
     const float spec_occ = compute_specular_occlusion(NoV, ao_vis, roughness) * spec_sky_vis;
     const float rough_ibl_atten = lerp(1.0, (daylight > 0.5 ? 0.38 : 0.22), smoothstep(0.72, 0.92, roughness));
     float3 indirect_spec = env_spec * spec_brdf_ibl * spec_occ * gi_comp.sky_top_amb.w * rough_ibl_atten;
 
-    if (clearcoat > 0.01) {
-        const float coat_f = (0.04 + 0.96 * pow(1.0 - NoV, 5.0)) * clearcoat;
+    if (coat_eff > 0.01) {
+        const float coat_f = (0.04 + 0.96 * pow(1.0 - NoV, 5.0)) * coat_eff;
         const float coat_so = compute_specular_occlusion(NoV, ao_vis, coat_rough) * spec_sky_vis;
-        const float3 env_coat = hdri_active
+        float3 env_coat = hdri_active
             ? (sample_hdri_specular(reflect(-V, N), coat_rough) * (daylight > 0.5 ? 0.85 : 1.35) * spec_sky_vis)
             : sample_pbr_env_ibl(reflect(-V, N), coat_rough, sky_zen, sky_hor, grd_col,
                                  L_sun, gi_comp.sun_col_exp.rgb, daylight, overcast_t, spec_sky_vis);
-        indirect_spec = indirect_spec * (1.0 - coat_f) + env_coat * coat_f * coat_so * gi_comp.sky_top_amb.w * 0.85;
+        if (ssr_hit.a > 0.01) {
+            env_coat = lerp(env_coat, ssr_hit.rgb, ssr_hit.a);
+        }
+        indirect_spec = indirect_spec * (1.0 - coat_f) + env_coat * coat_f * coat_so * gi_comp.sky_top_amb.w * 0.92;
     }
 
     // Debug Mode 2: INDIRECT GI ONLY (SUN, FLOODLIGHTS & LOCAL DIRECT LIGHTS 100% OFF!)
@@ -1444,11 +1553,11 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
 
             float3 ld, ls;
             eval_filament_direct(N, V, L_tw, NoV, ndl_tw, diffuse_col, F0, alpha, coat_alpha,
-                                 clearcoat, energy_comp, ld, ls);
+                                 coat_eff, energy_comp, ld, ls);
             direct_diff += ld * tw_rad;
             // True HDR stadium-pole specular roll-off: crisp rolling highlights on chrome bumpers & clearcoat paint
             // while rough matte track dirt stays velvety non-shiny!
-            const float spec_boost = lerp(lerp(1.0, 1.45, clearcoat), 2.65, metallic);
+            const float spec_boost = lerp(lerp(1.0, 1.55, coat_eff), 2.65, metallic);
             const float rough_tw_spec = lerp(spec_boost, 0.24, smoothstep(0.72, 0.90, roughness));
             direct_spec += ls * tw_rad * rough_tw_spec;
         }
@@ -1462,7 +1571,7 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
 
             float3 ld, ls;
             eval_filament_direct(N, V, L_sun, NoV, ndl, diffuse_col, F0, alpha, coat_alpha,
-                                 clearcoat, energy_comp, ld, ls);
+                                 coat_eff, energy_comp, ld, ls);
             direct_diff += ld * sun_rad;
             // Overcast clouds diffuse direct sun specular smoothly
             direct_spec += ls * sun_rad * (1.0 - overcast_t * 0.65);
@@ -1489,7 +1598,7 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
 
             float3 ld, ls;
             eval_filament_direct(N, V, L_d, NoV, max(ndl_d, 0.05), diffuse_col, F0, alpha, coat_alpha,
-                                 clearcoat, energy_comp, ld, ls);
+                                 coat_eff, energy_comp, ld, ls);
             direct_diff += ld * rad_d;
             direct_spec += ls * rad_d * 0.75;
         }

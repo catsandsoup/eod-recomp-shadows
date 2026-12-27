@@ -9,7 +9,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
+#include "third_party/bc7enc.h"
 
 namespace {
 
@@ -53,6 +55,76 @@ bool write_htx(const char *path, uint32_t w, uint32_t h, const std::vector<std::
     if (std::fwrite(hdr, 1, 16, f) != 16) { std::fclose(f); return false; }
     for (const auto &m : mips) {
         if (std::fwrite(m.data(), 1, m.size(), f) != m.size()) { std::fclose(f); return false; }
+    }
+    std::fclose(f);
+    return true;
+}
+
+// Phase 4A: Multi-threaded Hardware BC7 (EODHTX2) writer — 4x smaller on disk & VRAM!
+// Supported natively in hardware on Apple Silicon Metal, Windows D3D12/Vulkan, and Linux Vulkan.
+bool write_htx_bc7(const char *path, uint32_t w, uint32_t h,
+                   const std::vector<std::vector<uint8_t>> &mips, bool perceptual) {
+    static const bool bc7_ready = (bc7enc_compress_block_init(), true);
+    (void)bc7_ready;
+    bc7enc_compress_block_params params;
+    bc7enc_compress_block_params_init(&params);
+    if (perceptual) bc7enc_compress_block_params_init_perceptual_weights(&params);
+    else bc7enc_compress_block_params_init_linear_weights(&params);
+    params.m_max_partitions = 16;
+    params.m_uber_level = 0;
+
+    FILE *f = std::fopen(path, "wb");
+    if (!f) return false;
+    uint8_t hdr[16] = {'E','O','D','H','T','X','2',1, 0,0,0,0,0,0,0,0};
+    hdr[8]  = uint8_t(w & 255u); hdr[9]  = uint8_t((w >> 8) & 255u);
+    hdr[10] = uint8_t(h & 255u); hdr[11] = uint8_t((h >> 8) & 255u);
+    hdr[12] = uint8_t(mips.size());
+    if (std::fwrite(hdr, 1, 16, f) != 16) { std::fclose(f); return false; }
+
+    const unsigned n_threads = std::max(1u, std::thread::hardware_concurrency());
+    for (size_t l = 0; l < mips.size(); ++l) {
+        const uint32_t lw = std::max(1u, w >> l);
+        const uint32_t lh = std::max(1u, h >> l);
+        const uint32_t bx = (lw + 3u) / 4u;
+        const uint32_t by = (lh + 3u) / 4u;
+        const auto &src = mips[l];
+        std::vector<uint8_t> dst(size_t(bx) * by * 16u);
+
+        auto worker = [&](uint32_t y0, uint32_t y1) {
+            uint8_t blk[16 * 4];
+            for (uint32_t ty = y0; ty < y1; ++ty) {
+                for (uint32_t tx = 0; tx < bx; ++tx) {
+                    for (uint32_t py = 0; py < 4u; ++py) {
+                        const uint32_t sy = std::min(ty * 4u + py, lh - 1u);
+                        for (uint32_t px = 0; px < 4u; ++px) {
+                            const uint32_t sx = std::min(tx * 4u + px, lw - 1u);
+                            const size_t so = (size_t(sy) * lw + sx) * 4u;
+                            const size_t bo = (size_t(py) * 4u + px) * 4u;
+                            blk[bo + 0] = src[so + 0];
+                            blk[bo + 1] = src[so + 1];
+                            blk[bo + 2] = src[so + 2];
+                            blk[bo + 3] = src[so + 3];
+                        }
+                    }
+                    bc7enc_compress_block(dst.data() + (size_t(ty) * bx + tx) * 16u, blk, &params);
+                }
+            }
+        };
+
+        if (by >= 8u && n_threads > 1u) {
+            const uint32_t tc = std::min<uint32_t>(n_threads, by);
+            std::vector<std::thread> pool;
+            pool.reserve(tc);
+            for (uint32_t t = 0; t < tc; ++t) {
+                const uint32_t y0 = (by * t) / tc;
+                const uint32_t y1 = (by * (t + 1u)) / tc;
+                pool.emplace_back(worker, y0, y1);
+            }
+            for (auto &th : pool) th.join();
+        } else {
+            worker(0, by);
+        }
+        if (std::fwrite(dst.data(), 1, dst.size(), f) != dst.size()) { std::fclose(f); return false; }
     }
     std::fclose(f);
     return true;
@@ -429,7 +501,7 @@ int main(int argc, char **argv) {
         }
         std::vector<std::vector<uint8_t>> mips;
         build_rgba_mips(w, h, packed, mips);
-        return write_htx(argv[7], w, h, mips) ? 0 : 4;
+        return write_htx_bc7(argv[7], w, h, mips, false) ? 0 : 4;
     }
 
     if (mode == "micro") {
@@ -785,12 +857,12 @@ int main(int argc, char **argv) {
 
     std::vector<std::vector<uint8_t>> nrm_mips, orm_mips;
     build_toksvig_mips(w, h, nrm, orm, r_lo, nrm_mips, orm_mips);
-    if (!write_htx(out_nrm, w, h, nrm_mips)) return 6;
-    if (!write_htx(out_orm, w, h, orm_mips)) return 7;
+    if (!write_htx_bc7(out_nrm, w, h, nrm_mips, false)) return 6;
+    if (!write_htx_bc7(out_orm, w, h, orm_mips, false)) return 7;
     if (!alb.empty() && std::strcmp(out_alb, "-") != 0) {
         std::vector<std::vector<uint8_t>> alb_mips;
         build_rgba_mips(w, h, alb, alb_mips);
-        if (!write_htx(out_alb, w, h, alb_mips)) return 8;
+        if (!write_htx_bc7(out_alb, w, h, alb_mips, true)) return 8;
     }
     return 0;
 }

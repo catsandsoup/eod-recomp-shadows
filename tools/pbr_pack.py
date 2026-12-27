@@ -59,10 +59,15 @@ NB_FALLBACK_MAP = {
 
 def ensure_fast_binary():
     FAST_BIN.parent.mkdir(parents=True, exist_ok=True)
-    need_build = (not FAST_BIN.exists()) or (FAST_CPP.stat().st_mtime > FAST_BIN.stat().st_mtime)
+    bc7_cpp = ROOT / "tools" / "third_party" / "bc7enc.cpp"
+    need_build = (
+        (not FAST_BIN.exists())
+        or (FAST_CPP.stat().st_mtime > FAST_BIN.stat().st_mtime)
+        or (bc7_cpp.exists() and bc7_cpp.stat().st_mtime > FAST_BIN.stat().st_mtime)
+    )
     if need_build:
-        cmd = ["clang++", "-O3", "-std=c++20", str(FAST_CPP), "-o", str(FAST_BIN)]
-        print("[pbr_pack] Compiling C++20 CC0/Toksvig packer:", " ".join(cmd))
+        cmd = ["clang++", "-O3", "-std=c++20", "-pthread", str(FAST_CPP), str(bc7_cpp), "-o", str(FAST_BIN)]
+        print("[pbr_pack] Compiling C++20 CC0/Toksvig/BC7 packer:", " ".join(cmd))
         subprocess.run(cmd, check=True)
     return FAST_BIN
 

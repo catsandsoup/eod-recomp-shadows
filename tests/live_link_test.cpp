@@ -62,8 +62,11 @@ void reset() {}
 }
 namespace native {
 static int g_test_shadow_debug = 0;
+static bool g_test_classic_sky = false;
 void shadow_debug_set(int mode) { g_test_shadow_debug = mode; }
 int shadow_debug_get() { return g_test_shadow_debug; }
+void shadow_classic_sky_set(bool on) { g_test_classic_sky = on; }
+bool shadow_classic_sky_get() { return g_test_classic_sky; }
 void shadow_sun_set(bool, const float *) {}
 ShadowLabStats shadow_lab_stats() { ShadowLabStats s{}; s.debug_mode = g_test_shadow_debug; return s; }
 }

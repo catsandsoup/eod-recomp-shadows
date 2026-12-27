@@ -405,13 +405,16 @@ struct SunMaps {
     std::unique_ptr<plume::RenderPipeline> caster_pipeline, caster_ate_pipeline, gbuf_pipeline, gbuf_ate_pipeline, gbuf_pbr_pipeline, gbuf_pbr_ate_pipeline, receiver_pipeline, mask_pipeline, composite_pipeline;
     std::unique_ptr<plume::RenderPipeline> hdr_haze_pipeline, bloom_down_pipeline, bloom_up_pipeline, hdr_tonemap_pipeline, grass_pipeline;
     std::unique_ptr<plume::RenderTexture> scene_color, scene_depth, shadow_mask, ao_mask, gi_mask, albedo_copy, gbuf_normal, gbuf_mat, gbuf_depth;
-    std::unique_ptr<plume::RenderTexture> hdr_color, hdr_hazed, bloom_mip[kBloomMips];
+    std::unique_ptr<plume::RenderTexture> hdr_color, hdr_hazed, bloom_mip[kBloomMips], taa_hist;
     std::unique_ptr<plume::RenderBuffer> night_ubo, grass_ubo;
     std::unique_ptr<plume::RenderSampler> hdri_sampler, micro_sampler;
     std::unique_ptr<plume::RenderDescriptorSet> receiver_set, composite_set, hdr_haze_set, hdr_tonemap_set, grass_set;
     std::unique_ptr<plume::RenderDescriptorSet> bloom_down_set[kBloomMips], bloom_up_set[kBloomMips - 1];
     std::unique_ptr<plume::RenderFramebuffer> scene_framebuffer, mask_fb, gbuf_fb, hdr_fb, hdr_fx_fb, hdr_hazed_fb, bloom_fb[kBloomMips];
     uint32_t bloom_size[kBloomMips][2] = {};
+    float prev_vp[4][4] = {};
+    bool taa_hist_valid = false;
+    uint64_t taa_last_track_gen = 0;
     uint64_t color_image = 0, depth_image = 0;
     sun_cascades::CascadeHistory cascade_history{};
     sun_cascades::View cached_far_view{};
@@ -1460,17 +1463,53 @@ int32_t find_pbr_pack_entry(uint64_t ik, uint64_t pk, uint32_t w, uint32_t h, st
 
 uint8_t *prepare_upload(Texture &t, uint32_t w, uint32_t h, uint32_t mip_count);
 
+uint8_t *prepare_upload_bc7(Texture &t, uint32_t w, uint32_t h, uint32_t mip_count);
+
 std::unique_ptr<Texture> load_pbr_htx_file(const std::string &path) {
     if (path.empty()) return nullptr;
     std::unique_ptr<FILE, decltype(&std::fclose)> file(host_fopen(path.c_str(), "rb"), &std::fclose);
-    gs::hosttex::HtxHeader header{};
-    std::string why;
     uint8_t bytes[gs::hosttex::kHtxHeaderBytes];
     if (!file || std::fseek(file.get(), 0, SEEK_END) != 0) return nullptr;
     const long length = std::ftell(file.get());
     std::rewind(file.get());
-    if (length < 0 || std::fread(bytes, 1, sizeof(bytes), file.get()) != sizeof(bytes) ||
-        !gs::hosttex::parse_htx_header(bytes, size_t(length), header, why)) {
+    if (length < long(sizeof(bytes)) || std::fread(bytes, 1, sizeof(bytes), file.get()) != sizeof(bytes)) return nullptr;
+
+    // Phase 4A: Native Hardware BC7 (EODHTX2) support — 4x smaller on disk & VRAM!
+    const bool is_bc7 = (std::memcmp(bytes, "EODHTX2", 7) == 0 && bytes[7] == 1u);
+    if (is_bc7) {
+        const uint32_t w = uint32_t(bytes[8]) | (uint32_t(bytes[9]) << 8);
+        const uint32_t h = uint32_t(bytes[10]) | (uint32_t(bytes[11]) << 8);
+        const uint32_t levels = uint32_t(bytes[12]);
+        if (!w || !h || !levels || levels > 12u) return nullptr;
+        constexpr uint64_t kPbrBudgetBytes = 1536ull << 20;
+        if (g_pbr_pack_bytes + uint64_t(length) > kPbrBudgetBytes) return nullptr;
+        auto tex = std::make_unique<Texture>();
+        uint8_t *dst = prepare_upload_bc7(*tex, w, h, levels);
+        if (!dst) return nullptr;
+        bool complete = true;
+        for (uint32_t level = 0; level < levels && complete; ++level) {
+            const uint32_t lw = std::max(1u, w >> level);
+            const uint32_t lh = std::max(1u, h >> level);
+            const uint32_t bx = (lw + 3u) / 4u;
+            const uint32_t by = (lh + 3u) / 4u;
+            const uint32_t bx_pad = (bx + 15u) & ~15u;
+            const uint32_t src_row = bx * 16u;
+            const uint32_t dst_row = bx_pad * 16u;
+            for (uint32_t ty = 0; ty < by && complete; ++ty) {
+                complete = std::fread(dst + tex->offset[level] + size_t(ty) * dst_row, 1, src_row, file.get()) == src_row;
+            }
+        }
+        tex->staging->unmap();
+        if (!complete) return nullptr;
+        tex->pending_upload = true;
+        g_pbr_pack_bytes += tex->bytes;
+        g_r.uploads.push_back(tex.get());
+        return tex;
+    }
+
+    gs::hosttex::HtxHeader header{};
+    std::string why;
+    if (!gs::hosttex::parse_htx_header(bytes, size_t(length), header, why)) {
         std::fprintf(stderr, "[pbr-2a] invalid HTX %s: %s\n", path.c_str(), why.c_str());
         return nullptr;
     }
@@ -1873,6 +1912,29 @@ uint8_t *prepare_upload_fmt(Texture &t, uint32_t w, uint32_t h, uint32_t mip_cou
 
 uint8_t *prepare_upload(Texture &t, uint32_t w, uint32_t h, uint32_t mip_count) {
     return prepare_upload_fmt(t, w, h, mip_count, plume::RenderFormat::R8G8B8A8_UNORM, 4u);
+}
+
+uint8_t *prepare_upload_bc7(Texture &t, uint32_t w, uint32_t h, uint32_t mip_count) {
+    t.w = w;
+    t.h = h;
+    t.levels = mip_count;
+    t.guest_levels = mip_count;
+    t.texel_bytes = 16u; // Sentinel for hardware BC7_UNORM (4x4 blocks, 16 bytes/block)!
+    t.bytes = 0;
+    for (uint32_t l = 0; l < t.levels; ++l) {
+        const uint32_t lw = std::max(1u, w >> l);
+        const uint32_t lh = std::max(1u, h >> l);
+        const uint32_t bx_pad = (((lw + 3u) / 4u) + 15u) & ~15u;
+        const uint32_t by = (lh + 3u) / 4u;
+        t.offset[l] = t.bytes;
+        t.bytes += uint64_t(bx_pad) * 16ull * uint64_t(by);
+        t.bytes = (t.bytes + 511ull) & ~511ull;
+    }
+    t.tex = g_r.dev->createTexture(plume::RenderTextureDesc::Texture2D(w, h, mip_count, plume::RenderFormat::BC7_UNORM));
+    if (!t.tex || !static_cast<plume::VulkanTexture *>(t.tex.get())->imageView) return nullptr;
+    t.staging = g_r.dev->createBuffer(plume::RenderBufferDesc::UploadBuffer(t.bytes));
+    if (!t.staging || !static_cast<plume::VulkanBuffer *>(t.staging.get())->vk) return nullptr;
+    return static_cast<uint8_t *>(t.staging->map());
 }
 
 // HTX masks use the same validated full mip chain as host colour replacements. Their
@@ -2626,12 +2688,20 @@ void record_uploads(plume::RenderCommandList *cl) {
                                                                                     p.w, p.h, 1, ((p.w * 4 + 255) & ~255u) / 4, p.offset),
                                   p.x, p.y);
         if (t->parts.empty()) for (uint32_t l = 0; l < t->levels; l++) {
-            const uint32_t bpp = (t->texel_bytes == 8u) ? 8u : 4u;
-            const auto rfmt = (bpp == 8u) ? plume::RenderFormat::R16G16B16A16_FLOAT : plume::RenderFormat::R8G8B8A8_UNORM;
-            const uint32_t lw = std::max(1u, t->w >> l), lh = std::max(1u, t->h >> l), row = (lw * bpp + 255u) & ~255u;
-            cl->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(t->tex.get(), l),
-                                  plume::RenderTextureCopyLocation::PlacedFootprint(t->staging.get(), rfmt,
-                                                                                    lw, lh, 1, row / bpp, t->offset[l]));
+            const uint32_t lw = std::max(1u, t->w >> l), lh = std::max(1u, t->h >> l);
+            if (t->texel_bytes == 16u) {
+                const uint32_t bx_pad = (((lw + 3u) / 4u) + 15u) & ~15u;
+                cl->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(t->tex.get(), l),
+                                      plume::RenderTextureCopyLocation::PlacedFootprint(t->staging.get(), plume::RenderFormat::BC7_UNORM,
+                                                                                        lw, lh, 1, bx_pad * 4u, t->offset[l]));
+            } else {
+                const uint32_t bpp = (t->texel_bytes == 8u) ? 8u : 4u;
+                const auto rfmt = (bpp == 8u) ? plume::RenderFormat::R16G16B16A16_FLOAT : plume::RenderFormat::R8G8B8A8_UNORM;
+                const uint32_t row = (lw * bpp + 255u) & ~255u;
+                cl->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(t->tex.get(), l),
+                                      plume::RenderTextureCopyLocation::PlacedFootprint(t->staging.get(), rfmt,
+                                                                                        lw, lh, 1, row / bpp, t->offset[l]));
+            }
         }
         cl->barriers(plume::RenderBarrierStage::GRAPHICS,
                      plume::RenderTextureBarrier(t->tex.get(), plume::RenderTextureLayout::SHADER_READ));
@@ -3105,8 +3175,10 @@ struct GiShadowConstants {
     float hdri_hor[4];
     float hdri_sh9[9][4];
     float ssr_vp[4][4];
+    float prev_vp[4][4];
+    float taa_meta[4];
 };
-static_assert(sizeof(GiShadowConstants) == 1072, "GI+shadow+HDRI+SSR UBO layout");
+static_assert(sizeof(GiShadowConstants) == 1152, "GI+shadow+HDRI+SSR+TAA UBO layout");
 
 // Phase 2: GPU-Instanced 3D Infield & Trackside Grass (1 draw call, live 12-car flattening!)
 struct GrassInstance {
@@ -3325,8 +3397,10 @@ plume::RenderDescriptorSetDesc hdr_tonemap_desc() {
         {plume::RenderDescriptorRangeType::TEXTURE, 1, 1},
         {plume::RenderDescriptorRangeType::SAMPLER, 2, 1},
         {plume::RenderDescriptorRangeType::CONSTANT_BUFFER, 3, 1},
+        {plume::RenderDescriptorRangeType::TEXTURE, 4, 1},
+        {plume::RenderDescriptorRangeType::TEXTURE, 5, 1},
     };
-    return plume::RenderDescriptorSetDesc(ranges, 4);
+    return plume::RenderDescriptorSetDesc(ranges, 6);
 }
 
 plume::RenderDescriptorSetDesc grass_desc() {
@@ -3675,11 +3749,13 @@ bool bind_sun_target(const gs::hw::NativeSurfaces &surface) {
         maps.mask_scale = mscale;
     }
     if (!maps.albedo_copy || !maps.gbuf_normal || !maps.gbuf_mat || !maps.gbuf_depth ||
-        !maps.hdr_color || !maps.hdr_hazed || !maps.bloom_mip[0] || maps.size[0] != sw || maps.size[1] != sh) {
+        !maps.hdr_color || !maps.hdr_hazed || !maps.bloom_mip[0] || !maps.taa_hist || maps.size[0] != sw || maps.size[1] != sh) {
         if (maps.gbuf_normal) { Trash q{g_r.vb}; q.fb = std::move(maps.gbuf_fb); q.tex = std::move(maps.gbuf_normal); g_r.trash.push_back(std::move(q)); }
         if (maps.gbuf_mat)    { Trash q{g_r.vb}; q.tex = std::move(maps.gbuf_mat); g_r.trash.push_back(std::move(q)); }
         if (maps.gbuf_depth)  { Trash q{g_r.vb}; q.tex = std::move(maps.gbuf_depth); g_r.trash.push_back(std::move(q)); }
         if (maps.albedo_copy) { Trash q{g_r.vb}; q.tex = std::move(maps.albedo_copy); g_r.trash.push_back(std::move(q)); }
+        if (maps.taa_hist)    { Trash q{g_r.vb}; q.tex = std::move(maps.taa_hist); g_r.trash.push_back(std::move(q)); }
+        maps.taa_hist_valid = false;
         if (maps.hdr_color)   { Trash q{g_r.vb}; q.fb = std::move(maps.hdr_fb); q.tex = std::move(maps.hdr_color); g_r.trash.push_back(std::move(q)); }
         if (maps.hdr_hazed)   { Trash q{g_r.vb}; q.fb = std::move(maps.hdr_hazed_fb); q.tex = std::move(maps.hdr_hazed); g_r.trash.push_back(std::move(q)); }
         for (uint32_t m = 0; m < SunMaps::kBloomMips; ++m) {
@@ -3693,12 +3769,13 @@ bool bind_sun_target(const gs::hw::NativeSurfaces &surface) {
             }
         }
         maps.albedo_copy = g_r.dev->createTexture(plume::RenderTextureDesc::Texture2D(sw, sh, 1, plume::RenderFormat::R8G8B8A8_UNORM));
+        maps.taa_hist    = g_r.dev->createTexture(plume::RenderTextureDesc::Texture2D(sw, sh, 1, plume::RenderFormat::R8G8B8A8_UNORM));
         maps.gbuf_normal = g_r.dev->createTexture(plume::RenderTextureDesc::ColorTarget(sw, sh, plume::RenderFormat::R16G16B16A16_FLOAT));
         maps.gbuf_mat    = g_r.dev->createTexture(plume::RenderTextureDesc::ColorTarget(sw, sh, plume::RenderFormat::R8G8B8A8_UNORM));
         maps.gbuf_depth  = g_r.dev->createTexture(plume::RenderTextureDesc::DepthTarget(sw, sh, plume::RenderFormat::D32_FLOAT));
         maps.hdr_color   = g_r.dev->createTexture(plume::RenderTextureDesc::ColorTarget(sw, sh, plume::RenderFormat::R16G16B16A16_FLOAT));
         maps.hdr_hazed   = g_r.dev->createTexture(plume::RenderTextureDesc::ColorTarget(sw, sh, plume::RenderFormat::R16G16B16A16_FLOAT));
-        if (!maps.albedo_copy || !maps.gbuf_normal || !maps.gbuf_mat || !maps.gbuf_depth || !maps.hdr_color || !maps.hdr_hazed)
+        if (!maps.albedo_copy || !maps.taa_hist || !maps.gbuf_normal || !maps.gbuf_mat || !maps.gbuf_depth || !maps.hdr_color || !maps.hdr_hazed)
             return false;
         const plume::RenderTexture *gb_att[] = {maps.gbuf_normal.get(), maps.gbuf_mat.get()};
         maps.gbuf_fb = g_r.dev->createFramebuffer(plume::RenderFramebufferDesc(gb_att, 2, maps.gbuf_depth.get()));
@@ -3788,6 +3865,8 @@ bool bind_sun_target(const gs::hw::NativeSurfaces &surface) {
     tmset->setTexture(1, maps.bloom_mip[0].get(), sampled);
     tmset->setSampler(2, g_r.samplers[14].get());
     tmset->setBuffer(3, maps.night_ubo.get(), sizeof(GiShadowConstants));
+    tmset->setTexture(4, depth.get(), sampled);
+    tmset->setTexture(5, maps.taa_hist.get(), sampled);
 
     maps.scene_color = std::move(color);
     maps.scene_depth = std::move(depth);
@@ -4785,11 +4864,27 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
         std::memset(ubo.hdri_sh9, 0, sizeof ubo.hdri_sh9);
     }
 
-    // Phase 3B: Exact Reversed-Z world->clip matrix for Roughness-Aware Screen-Space Reflections!
+    // Phase 3B + Phase 4C: Exact Reversed-Z world->clip matrix for SSR & Reprojection TAA!
+    const int eff_mode = (dbg_mode != 0) ? dbg_mode : (env_mask ? 1 : 0);
+    const uint64_t cur_tgen = eod::engine::active_generation();
+    const bool taa_reset = cut_invalidated || (maps.taa_last_track_gen != cur_tgen) || (eff_mode != 0);
     {
         const double ws_ssr = camera.w_scale > 0 ? double(camera.w_scale) : 1.0;
         for (int r = 0; r < 4; ++r)
             for (int c = 0; c < 4; ++c) ubo.ssr_vp[r][c] = float(clip[r][c] * ws_ssr);
+        if (maps.taa_hist_valid && !taa_reset) {
+            std::memcpy(ubo.prev_vp, maps.prev_vp, sizeof ubo.prev_vp);
+            ubo.taa_meta[0] = 1.0f;
+            ubo.taa_meta[1] = 0.72f;
+            ubo.taa_meta[2] = 0.14f;
+            ubo.taa_meta[3] = 0.0f;
+        } else {
+            std::memcpy(ubo.prev_vp, ubo.ssr_vp, sizeof ubo.prev_vp);
+            ubo.taa_meta[0] = 0.0f;
+            ubo.taa_meta[1] = 0.0f;
+            ubo.taa_meta[2] = 0.0f;
+            ubo.taa_meta[3] = 0.0f;
+        }
     }
 
     if (void *dst = maps.night_ubo->map()) {
@@ -4824,7 +4919,6 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
     pc.transition[2] = camera.near_z;
     pc.transition[3] = float(res);
 
-    const int eff_mode = (dbg_mode != 0) ? dbg_mode : (env_mask ? 1 : 0);
     pc.surface[0] = 1.0f / surface.width;
     pc.surface[1] = 1.0f / surface.height;
     pc.surface[2] = float(eff_mode);
@@ -5182,10 +5276,13 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
         list.barriers(graphics, h_read, 2);
     }
 
-    // ---- LAYER 7 PASS 3C: LINEAR AgX FILMIC TONEMAP + EXACT sRGB ENCODE -> s.color (BIT-EXACT HUD AFTER!) ----
+    // ---- LAYER 7 PASS 3C: LINEAR AgX TONEMAP + REPROJECTION TAA + sRGB ENCODE -> s.color (BIT-EXACT HUD AFTER!) ----
     {
-        const RenderTextureBarrier tm_in(color, RenderTextureLayout::COLOR_WRITE);
-        list.barriers(graphics, &tm_in, 1);
+        const RenderTextureBarrier tm_in[] = {
+            {color, RenderTextureLayout::COLOR_WRITE},
+            {maps.taa_hist.get(), sampled},
+        };
+        list.barriers(graphics, tm_in, 2);
         list.setFramebuffer(maps.scene_framebuffer.get());
         list.setViewports(RenderViewport(0, 0, float(surface.width), float(surface.height)));
         list.setScissors(RenderRect(sc_x0, sc_y0, sc_x1, sc_y1));
@@ -5195,6 +5292,27 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
         list.setGraphicsPushConstants(0, &pc, 0, sizeof pc);
         list.drawInstanced(3, 1, 0, 0);
         list.setFramebuffer(nullptr);
+
+        // Save pre-HUD resolved frame into TAA history buffer (PASS_HUD runs strictly AFTER this -> 0-diff HUD!)
+        if (eff_mode == 0) {
+            const RenderTextureBarrier taa_cp[] = {
+                {color, RenderTextureLayout::COPY_SOURCE},
+                {maps.taa_hist.get(), RenderTextureLayout::COPY_DEST},
+            };
+            list.barriers(RenderBarrierStage::COPY, taa_cp, 2);
+            list.copyTextureRegion(RenderTextureCopyLocation::Subresource(maps.taa_hist.get(), 0),
+                                   RenderTextureCopyLocation::Subresource(color, 0));
+            const RenderTextureBarrier taa_done[] = {
+                {color, RenderTextureLayout::COLOR_WRITE},
+                {maps.taa_hist.get(), sampled},
+            };
+            list.barriers(graphics, taa_done, 2);
+            std::memcpy(maps.prev_vp, ubo.ssr_vp, sizeof maps.prev_vp);
+            maps.taa_hist_valid = true;
+            maps.taa_last_track_gen = cur_tgen;
+        } else {
+            maps.taa_hist_valid = false;
+        }
     }
 
     const auto drawn = ++maps.resolved;
@@ -9283,9 +9401,9 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
                 if (strip_skyline_bg) {
                     for (uint32_t x = 0; x < lw; ++x) {
                         const uint8_t r = srow[x * 4 + 0], g = srow[x * 4 + 1], b = srow[x * 4 + 2];
-                        drow[x * 4 + 0] = (r > 36u) ? uint8_t(r - 36u) : 0u;
-                        drow[x * 4 + 1] = (g > 40u) ? uint8_t(g - 40u) : 0u;
-                        drow[x * 4 + 2] = (b > 48u) ? uint8_t(b - 48u) : 0u;
+                        drow[x * 4 + 0] = (r > 54u) ? uint8_t(r - 54u) : 0u;
+                        drow[x * 4 + 1] = (g > 56u) ? uint8_t(g - 56u) : 0u;
+                        drow[x * 4 + 2] = (b > 62u) ? uint8_t(b - 62u) : 0u;
                         drow[x * 4 + 3] = srow[x * 4 + 3];
                     }
                 } else {

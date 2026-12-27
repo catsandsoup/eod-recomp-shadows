@@ -1395,8 +1395,8 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
             const float peak = max(albedo_srgb.r, max(albedo_srgb.g, albedo_srgb.b));
             const float3 warm_bulb = float3(1.12, 1.00, 0.82);
             // Keep dark metal brackets dark while blazing bulb faces > 12.0 linear HDR for clean Karis + AgX bloom!
-            const float bulb_mask = smoothstep(0.18, 0.55, peak);
-            const float3 em_rad = lerp(lin_em * 1.2, max(lin_em, warm_bulb * 0.90) * 14.5, bulb_mask);
+            const float bulb_mask = smoothstep(0.32, 0.68, peak);
+            const float3 em_rad = lerp(lin_em * 1.15, max(lin_em, warm_bulb * 0.88) * 14.0, bulb_mask);
             return float4(em_rad, 1.0);
         }
         return float4(lin_em, 1.0);
@@ -1438,9 +1438,9 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
     const float3 sky_zen = gi_comp.sky_top_amb.rgb * sky_vis;
     const float3 sky_hor = gi_comp.sky_hor_fog.rgb * lerp(0.35, 1.0, sky_vis);
     const float3 grd_col = gi_comp.ground_meta.rgb * lerp(0.86, 1.0, sky_vis);
-    // Warm indoor ground-bounce floor (~0.24 effective diffuse indoors after sky_top_amb.w) so covered
-    // wooden bridges (Welch) & cars inside stay warmly readable while spec_sky_vis stays HARD 0.0!
-    const float3 warm_indoor_bounce = lerp(grd_col, float3(0.46, 0.38, 0.28), 0.55) * (daylight > 0.5 ? 2.55 : 0.42);
+    // Warm indoor ground-bounce floor so covered wooden bridges (Welch) & night underpasses (Kenyon)
+    // stay cleanly readable while spec_sky_vis stays HARD 0.0 indoors!
+    const float3 warm_indoor_bounce = lerp(grd_col, float3(0.46, 0.38, 0.28), 0.55) * (daylight > 0.5 ? 2.55 : 1.05);
 
     // GAP 10 + Phase 1: Evaluate True World-Space HDRI SH9 Diffuse Irradiance with Bent Normal N_bent!
     // (sh9 already incorporates Lambertian A_l / pi normalization in tools/hdri_prefilter.cpp.)
@@ -2046,13 +2046,13 @@ GrassVsOut vs_grass_3d(GrassIn inst, uint vid : SV_VertexID) {
     const float3 right_v = float3(cs, 0.0, sn);
     const float3 fwd_v   = float3(-sn, 0.0, cs);
 
-    // Organic per-blade spread (0.28m clump radius) + height variation so clumps look lush & shaggy!
-    const float b_scale = (blade_id == 0u) ? 1.08 : ((blade_id == 1u) ? 0.94 : ((blade_id == 2u) ? 0.82 : ((blade_id == 3u) ? 1.00 : 0.72)));
-    const float b_rad   = (blade_id == 0u) ? 0.02 : ((blade_id == 1u) ? 0.14 : ((blade_id == 2u) ? 0.22 : ((blade_id == 3u) ? 0.19 : 0.28)));
-    const float3 b_off  = fwd_v * b_rad + right_v * (b_rad * 0.45 * ((blade_id & 1u) != 0u ? 1.0 : -1.0));
+    // Organic per-blade spread (0.34m clump radius) + height variation so clumps look lush & shaggy!
+    const float b_scale = (blade_id == 0u) ? 1.12 : ((blade_id == 1u) ? 0.96 : ((blade_id == 2u) ? 0.85 : ((blade_id == 3u) ? 1.02 : 0.76)));
+    const float b_rad   = (blade_id == 0u) ? 0.03 : ((blade_id == 1u) ? 0.17 : ((blade_id == 2u) ? 0.27 : ((blade_id == 3u) ? 0.23 : 0.34)));
+    const float3 b_off  = fwd_v * b_rad + right_v * (b_rad * 0.48 * ((blade_id & 1u) != 0u ? 1.0 : -1.0));
 
     float h = inst.pos_h.w * b_scale * dfade;
-    const float half_w = lerp(0.042, 0.018, tip_t) * (0.72 + 0.55 * inst.rot_col.z) * (0.65 + 0.35 * dfade);
+    const float half_w = lerp(0.054, 0.022, tip_t) * (0.74 + 0.55 * inst.rot_col.z) * (0.65 + 0.35 * dfade);
 
     // Travelling organic wind gust wave (roots stay locked at tip_t=0!)
     const float t_sim = grass_u.time_cam.x;

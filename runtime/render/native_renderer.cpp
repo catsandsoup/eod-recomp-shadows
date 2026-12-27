@@ -4776,12 +4776,13 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
                 gt.col_i[0]  = warm ? 1.14f : 1.04f;
                 gt.col_i[1]  = warm ? 0.98f : 0.99f;
                 gt.col_i[2]  = warm ? 0.75f : 0.88f;
-                // Balanced tower power (paired with soft distance clamp in HLSL so walls never clip white,
-                // while oval + infield receive rich sweeping stadium pools!)
+                // Physical multi-tower normalization: prevents 4 overlapping towers on compact ovals (Baxter/Bemidji)
+                // from stacking to 4x daylight exposure while keeping Anoka/Hastings/Gilroy pools dramatic!
+                const float tower_norm = 1.0f / std::sqrt(std::max(1.0f, float(night_towers.size()) * 0.58f));
                 const float prox_w = (pole_h >= 17.5f)
-                    ? (0.78f + 0.35f * float(nt.weight))
-                    : std::clamp(0.42f + 0.72f * float(nt.weight), 0.42f, 1.10f);
-                gt.col_i[3]  = (pole_h >= 17.5f ? 15.5f : 12.0f) * prox_w;
+                    ? (0.76f + 0.32f * float(nt.weight))
+                    : std::clamp(0.42f + 0.68f * float(nt.weight), 0.42f, 1.05f);
+                gt.col_i[3]  = (pole_h >= 17.5f ? 14.5f : 11.2f) * prox_w * tower_norm;
                 maps.last_night_towers.push_back({{gt.pos_r[0], gt.pos_r[1], gt.pos_r[2]}, eff_r, float(nt.weight)});
             }
         }
@@ -9307,6 +9308,61 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
         const double c = b / 255.0;
         return (c <= 0.04045) ? (c / 12.92) : std::pow((c + 0.055) / 1.055, 2.4);
     };
+    // Zero-Guessing Cooked 3D Mesh Geometry Audit per Texture:
+    // Computes real triangle count, blend count, avg |Ny|, and y_max directly from cooked vertices/indices
+    // so PS2 fake ground light-pools & shadows are suppressed cleanly and ground/concrete meshes can NEVER
+    // be misclassified as 12-nit HDR emissive lamp bulbs!
+    struct TexGeomStats {
+        uint32_t tris = 0;
+        uint32_t blend_tris = 0;
+        double sum_abs_ny = 0.0;
+        float y_max = -1e9f;
+    };
+    std::vector<TexGeomStats> tgeom(textures.size());
+    if (!room) {
+        const size_t n_obj_g = world->object_count();
+        for (size_t oi = 0; oi < n_obj_g; ++oi) {
+            if (oi < world->cold.size() && world->cold[oi].lod_level > 0) continue;
+            const uint32_t mid = world->model_ids[oi];
+            if (mid >= world->models.size()) continue;
+            const auto &mdl = world->models[mid];
+            const float *M = world->world_matrices[oi].m;
+            const uint32_t p_end = std::min<uint32_t>(mdl.first_part + mdl.part_count, uint32_t(world->mesh_parts.size()));
+            for (uint32_t pi = mdl.first_part; pi < p_end; ++pi) {
+                const auto &part = world->mesh_parts[pi];
+                if (!part.index_count || part.material >= world->materials.size()) continue;
+                const auto &mat = world->materials[part.material];
+                if (mat.texture >= tgeom.size()) continue;
+                auto &gs = tgeom[mat.texture];
+                const bool is_bl = (pi >= mdl.first_blend_part) || (mat.alpha == eod::assets::AlphaKind::Blend);
+                const uint32_t i_end = std::min<uint32_t>(part.first_index + part.index_count, uint32_t(indices.size()));
+                for (uint32_t ii = part.first_index; ii + 2 < i_end; ii += 3) {
+                    const uint32_t ia = uint32_t(int64_t(part.base_vertex) + indices[ii + 0]);
+                    const uint32_t ib = uint32_t(int64_t(part.base_vertex) + indices[ii + 1]);
+                    const uint32_t ic = uint32_t(int64_t(part.base_vertex) + indices[ii + 2]);
+                    if (ia >= verts.size() || ib >= verts.size() || ic >= verts.size()) continue;
+                    auto xf = [&](const float p[3], float o[3]) {
+                        o[0] = M[0] * p[0] + M[4] * p[1] + M[8]  * p[2] + M[12];
+                        o[1] = M[1] * p[0] + M[5] * p[1] + M[9]  * p[2] + M[13];
+                        o[2] = M[2] * p[0] + M[6] * p[1] + M[10] * p[2] + M[14];
+                    };
+                    float p0[3], p1[3], p2[3];
+                    xf(verts[ia].p, p0); xf(verts[ib].p, p1); xf(verts[ic].p, p2);
+                    gs.y_max = std::max({gs.y_max, p0[1], p1[1], p2[1]});
+                    const float e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], e1z = p1[2] - p0[2];
+                    const float e2x = p2[0] - p0[0], e2y = p2[1] - p0[1], e2z = p2[2] - p0[2];
+                    const float nx = e1y * e2z - e1z * e2y;
+                    const float ny = e1z * e2x - e1x * e2z;
+                    const float nz = e1x * e2y - e1y * e2x;
+                    const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+                    if (len > 1e-6f) gs.sum_abs_ny += double(std::fabs(ny) / len);
+                    ++gs.tris;
+                    if (is_bl) ++gs.blend_tris;
+                }
+            }
+        }
+    }
+
     uint32_t uploaded_tex = 0;
     for (size_t i = 0; i < textures.size(); ++i) {
         const auto &td = textures[i];
@@ -9317,8 +9373,27 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
             low.reserve(sv.size());
             for (unsigned char c : sv) low.push_back(char(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c));
             strip_skyline_bg = (!room && low == "skylin2.tex");
-            const bool is_add = (low == "light.tex" || low == "light2.tex" ||
-                                 low.find("flare") != std::string::npos ||
+            const auto &gs = tgeom[i];
+            const double avg_ny = (gs.tris > 0) ? (gs.sum_abs_ny / double(gs.tris)) : 0.0;
+            const bool is_flat_ground_sheet = (!room && gs.tris >= 16u && avg_ny > 0.85 && gs.y_max < 15.0f);
+            const bool is_blended_mesh = (gs.blend_tris > 0u);
+
+            const int32_t midx = material_of({td.index_key, td.palette_key, td.width, td.height});
+            const std::string_view surf = (midx >= 0) ? std::string_view(g_mats[(size_t)midx].surface) : std::string_view{};
+            const bool mat_fake = (surf == "fake_shadow");
+            // Suppress BOTH legacy PS2 fake ground shadow quads AND PS2 fake baked ground light-pool sheets
+            // (light.tex, light2.tex, light02.tex, trklites.tex, trklite1.tex, gglights.tex) because real-time
+            // 4-tower stadium floodlights & CSM shadows replace them cleanly (Rule 0)!
+            const bool is_fake_ground_light_pool = is_flat_ground_sheet && (is_blended_mesh || mat_fake || surf == "emissive_light") &&
+                                                   (mat_fake || surf == "emissive_light" || low == "light.tex" || low == "light2.tex" ||
+                                                    low == "light02.tex" || low == "trklites.tex" || low == "trklite1.tex" || low == "gglights.tex");
+            if (mat_fake || is_fake_ground_light_pool ||
+                low.find("shad") != std::string_view::npos ||
+                low.find("-sh") != std::string_view::npos || low.find("_sh") != std::string_view::npos) {
+                ct.tex_fake_shadow[i] = 1u;
+            }
+            const bool is_add = (!ct.tex_fake_shadow[i]) &&
+                                (low.find("flare") != std::string::npos ||
                                  low.find("glow") != std::string::npos ||
                                  // Light on solid black in the disc's tracks (bridge stars, lamps, lens spots)
                                  // + Anoka opaque night skyline cards (skylblur/skylin2) so dark edges vanish seamlessly!
@@ -9326,36 +9401,32 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
                                  low == "ma-blit3.tex" || low == "lensf.tex" || low == "lensf2.tex" ||
                                  low == "skylblur.tex" || low == "skylin2.tex");
             if (is_add) ct.tex_additive[i] = 1u;
-            const int32_t midx = material_of({td.index_key, td.palette_key, td.width, td.height});
-            const std::string_view surf = (midx >= 0) ? std::string_view(g_mats[(size_t)midx].surface) : std::string_view{};
-            const bool mat_fake = (surf == "fake_shadow");
-            if (mat_fake || low.find("shad") != std::string_view::npos ||
-                low.find("-sh") != std::string_view::npos || low.find("_sh") != std::string_view::npos) {
-                ct.tex_fake_shadow[i] = 1u;
-            }
             const bool is_sky = (surf == "sky" || surf == "backdrop" ||
                                  low.find("sky") != std::string_view::npos ||
                                  low.find("cloud") != std::string_view::npos ||
                                  low.find("horizon") != std::string_view::npos ||
                                  low.find("ho-") != std::string_view::npos);
-            // Genuine stadium floodlight bulb banks ONLY (never metal poles like in-lite.tex / lit2.tex / lpole*!)
-            const bool is_lamp_fixture = (!is_sky && !ct.tex_fake_shadow[i] &&
-                                          low != "trklites.tex" && low != "trklite1.tex" &&
-                                          low != "in-lite.tex" && low != "lit2.tex" &&
+            const bool is_structural_surf = (surf == "concrete" || surf == "metal_bare" || surf == "metal_painted" ||
+                                             surf == "wood" || surf == "dirt" || surf == "grass_ground" ||
+                                             surf == "asphalt" || surf == "sign_decal" || surf == "rubber" ||
+                                             surf == "car_paint" || surf == "brick" || surf == "rock");
+            // Geometrically validated HDR stadium floodlight bulb banks ONLY:
+            // Strictly excludes horizontal ground meshes (avg_ny >= 0.72), huge structural meshes (tris >= 900),
+            // structural surfaces (concrete/wood/metal/dirt), and metal poles!
+            const bool is_lamp_fixture = (!is_sky && !ct.tex_fake_shadow[i] && !is_structural_surf &&
+                                          avg_ny < 0.72 && gs.tris < 900u &&
+                                          low != "in-lite.tex" && low != "lit2.tex" && low != "stand3.tex" &&
+                                          low != "ride3.tex" && low != "chair2.tex" && low != "fade.tex" &&
                                           low.find("pole") == std::string_view::npos &&
-                                          (surf == "emissive_light" || low == "lamp.tex" || low == "ma-lite3.tex" ||
-                                           low == "hywlite1.tex" || low == "twrlite1.tex" || low == "litefl2.tex" ||
-                                           low == "ma-blit3.tex" || low == "an-flt01.tex" || low == "an-flt03.tex" ||
+                                          (surf == "emissive_light" || low == "lamp.tex" || low == "twrlite1.tex" ||
+                                           low == "litefl2.tex" || low == "ma-blit3.tex" || low == "an-flt03.tex" ||
                                            low == "glare.tex" || low == "lt-1.tex" || low == "redlight.tex" ||
-                                           low == "light.tex" || low == "light2.tex"));
+                                           low == "clight.tex" || low == "clight2.tex" || low == "neonred.tex"));
             if (is_lamp_fixture) ct.tex_emissive_lamp[i] = 1u;
+            // Zero blind "lite"/"light" substring exclusions: solid poles (dd-light, lpole4, in-lite) remain solid casters!
             const bool is_non_caster = is_add || ct.tex_fake_shadow[i] || is_sky || is_lamp_fixture ||
-                                       surf == "water" || surf == "glass" || surf == "emissive_light" || surf == "fx" ||
-                                       low.find("water") != std::string_view::npos ||
-                                       low.find("lite") != std::string_view::npos ||
-                                       low.find("light") != std::string_view::npos ||
-                                       low.find("cone") != std::string_view::npos ||
-                                       low.find("beam") != std::string_view::npos;
+                                       surf == "water" || surf == "glass" || surf == "fx" ||
+                                       low.find("water") != std::string_view::npos;
             if (is_non_caster) ct.tex_non_caster[i] = 1u;
 
             // Accumulate real average ground bounce & sky colors for this track's Phase 1-2 GI!
@@ -9522,10 +9593,20 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
             }
         }
         if (!gtris.empty() && total_area > 1.0) {
-            constexpr uint32_t kMaxTufts = 200000u; // Up to 200K 5-blade clumps = 1,000,000 3D grass blades!
-            const double density = std::min(7.5, double(kMaxTufts) / total_area);
+            // Prioritize infield & near-track grass (within 150m of arena center) at 2.8x density so large-terrain
+            // tracks like Mankato, Dundas, Eagan & Anoka get lush Wreckfest 2 infield turf instead of sparse spikes!
+            double weighted_area = 0.0;
+            for (const GrassTri &gt : gtris) {
+                const float cx = (gt.p0[0] + gt.p1[0] + gt.p2[0]) * (1.0f / 3.0f);
+                const float cz = (gt.p0[2] + gt.p1[2] + gt.p2[2]) * (1.0f / 3.0f);
+                const float r2 = cx * cx + cz * cz;
+                const double w = (r2 < 150.0f * 150.0f) ? 2.8 : 0.65;
+                weighted_area += double(gt.area) * w;
+            }
+            constexpr uint32_t kMaxTufts = 260000u; // Up to 260K 5-blade clumps = 1,300,000 3D grass blades!
+            const double base_density = std::min(7.5, double(kMaxTufts) / std::max(weighted_area, 1.0));
             std::vector<GrassInstance> insts;
-            insts.reserve(std::min<size_t>(kMaxTufts, size_t(total_area * density) + 256));
+            insts.reserve(kMaxTufts);
             uint32_t rng = 0x9E3779B9u;
             auto next_f = [&]() -> float {
                 rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
@@ -9533,7 +9614,11 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
             };
             double carry = 0.0;
             for (const GrassTri &gt : gtris) {
-                carry += double(gt.area) * density;
+                const float cx = (gt.p0[0] + gt.p1[0] + gt.p2[0]) * (1.0f / 3.0f);
+                const float cz = (gt.p0[2] + gt.p1[2] + gt.p2[2]) * (1.0f / 3.0f);
+                const float r2 = cx * cx + cz * cz;
+                const double w = (r2 < 150.0f * 150.0f) ? 2.8 : 0.65;
+                carry += double(gt.area) * base_density * w;
                 const uint32_t cnt = uint32_t(carry);
                 carry -= double(cnt);
                 for (uint32_t k = 0; k < cnt && insts.size() < kMaxTufts; ++k) {
@@ -9546,12 +9631,12 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
                     // Multi-octave organic clumping/bare-spot mask (natural derby turf, NOT uniform astroturf!)
                     const float patch = 0.50f + 0.30f * std::sin(wx * 0.21f + wz * 0.14f) * std::cos(wx * 0.13f - wz * 0.23f)
                                               + 0.20f * std::sin(wx * 0.57f - wz * 0.49f);
-                    if (patch < 0.24f && next_f() < 0.72f) continue;
+                    if (patch < 0.20f && next_f() < 0.60f) continue;
                     GrassInstance gi{};
                     gi.pos_h[0] = wx;
                     gi.pos_h[1] = wy;
                     gi.pos_h[2] = wz;
-                    gi.pos_h[3] = std::clamp((0.12f + 0.16f * next_f()) * (0.72f + 0.55f * patch), 0.10f, 0.30f);
+                    gi.pos_h[3] = std::clamp((0.14f + 0.17f * next_f()) * (0.76f + 0.52f * patch), 0.12f, 0.34f);
                     gi.rot_col[0] = next_f() * 6.2831853f;
                     gi.rot_col[1] = 0.18f + 0.36f * next_f();
                     gi.rot_col[2] = std::clamp(0.65f * next_f() + 0.35f * (1.0f - patch), 0.0f, 1.0f);
@@ -9771,8 +9856,9 @@ void draw_cooked_world(const WorldSubmission &cmd) {
                     const auto &mat = world->materials[part.material];
                     tex_idx = mat.texture;
                     if (tex_idx < ct.textures.size() && ct.textures[tex_idx]) {
-                        // Suppress legacy baked PS2 building shadow quads (-sh / _sh / fake_shadow) when real-time shadows are active!
-                        if (!room && blend_pass && !g_config.remaster_engine &&
+                        // Suppress legacy PS2 fake ground shadows & fake baked ground light-pool overlays in BOTH
+                        // opaque & blend passes when real-time PBR/GI shadows & stadium floodlights are active (Rule 0)!
+                        if (!room && !g_config.remaster_engine &&
                             g_shadow_debug_mode.load(std::memory_order_relaxed) != 3 &&
                             tex_idx < ct.tex_fake_shadow.size() && ct.tex_fake_shadow[tex_idx]) {
                             ++g_r.sun_maps.suppressed_fake_shadows;

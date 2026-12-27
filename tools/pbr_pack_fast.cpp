@@ -857,7 +857,9 @@ int main(int argc, char **argv) {
 
     std::vector<std::vector<uint8_t>> nrm_mips, orm_mips;
     build_toksvig_mips(w, h, nrm, orm, r_lo, nrm_mips, orm_mips);
-    if (!write_htx_bc7(out_nrm, w, h, nrm_mips, false)) return 6;
+    if (std::strcmp(out_nrm, "-") != 0) {
+        if (!write_htx_bc7(out_nrm, w, h, nrm_mips, false)) return 6;
+    }
     if (!write_htx_bc7(out_orm, w, h, orm_mips, false)) return 7;
     if (!alb.empty() && std::strcmp(out_alb, "-") != 0) {
         std::vector<std::vector<uint8_t>> alb_mips;

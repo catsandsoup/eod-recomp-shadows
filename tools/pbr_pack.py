@@ -81,7 +81,7 @@ def load_disc_texture(disc: Path, asset_id: str):
     return w, h, bytes(rgba)
 
 
-def select_vertical_slice_entries(manifest: dict):
+def select_vertical_slice_entries(manifest: dict, all_tracks: bool = False):
     selected = {}
     for e in manifest["entries"]:
         cls = e["bucket2_material_bible"]["class"]
@@ -95,23 +95,23 @@ def select_vertical_slice_entries(manifest: dict):
         tris = e["bucket1_uv"]["tri_count"] or 0
         tlow = e["texture_name"].lower()
 
-        keep = False
-        if grp.startswith("hero_car") or grp in ("shared_wheels", "shared_race_props", "shared_vehicle_parts"):
-            keep = True
-        elif grp == "anoka":
-            # Anoka pilot: cover ALL 3D Anoka track surfaces, grass, sponsor walls, concrete walls, bridge & structures!
-            keep = True
-        elif grp in ("woodly", "hastings"):
-            if (cls in ("dirt", "grass") and tris >= 500) or (cls in ("hay", "rubber") and tris >= 200) or tris >= 650:
+        keep = all_tracks
+        if not keep:
+            if grp.startswith("hero_car") or grp in ("shared_wheels", "shared_race_props", "shared_vehicle_parts"):
                 keep = True
-            elif any(k in tlow for k in (
-                "wall3", "dirt01", "rd-1", "rd-4", "fig-8", "mud3", "hills",
-                "b-tire", "f-tire", "dd-wood", "p-wood", "grail", "m-fence", "road2", "ramp3", "ramp-in",
-            )):
+            elif grp == "anoka":
                 keep = True
-        elif grp == "welch":
-            if tris >= 1500 or any(k in tlow for k in ("bridge", "roof", "dirt01")):
-                keep = True
+            elif grp in ("woodly", "hastings"):
+                if (cls in ("dirt", "grass") and tris >= 500) or (cls in ("hay", "rubber") and tris >= 200) or tris >= 650:
+                    keep = True
+                elif any(k in tlow for k in (
+                    "wall3", "dirt01", "rd-1", "rd-4", "fig-8", "mud3", "hills",
+                    "b-tire", "f-tire", "dd-wood", "p-wood", "grail", "m-fence", "road2", "ramp3", "ramp-in",
+                )):
+                    keep = True
+            elif grp == "welch":
+                if tris >= 1500 or any(k in tlow for k in ("bridge", "roof", "dirt01")):
+                    keep = True
 
         if keep:
             prev = selected.get(key)
@@ -120,37 +120,49 @@ def select_vertical_slice_entries(manifest: dict):
     return list(selected.values())
 
 
-def resolution_for_entry(e: dict):
+def resolution_for_entry(e: dict, all_tracks: bool = False):
     cls = e["bucket2_material_bible"]["class"]
     tris = e["bucket1_uv"]["tri_count"] or 0
     grp = e["source_group"]
-    tlow = e["texture_name"].lower()
+    tlow = e["texture_name"].split("->")[-1].lower()
 
     if cls == "car_paint":
-        # 2K ORM for Hero Car #296 & School Bus #540; crisp 1024x512 ORM for AI cars (keeps VRAM & load times super lean!)
         if any(k in tlow for k in ("296.", "540.")):
             return 2048, 1024
-        return 1024, 512
-    if cls == "dirt" and (
-        tris >= 800
-        or any(k in tlow for k in ("an-road", "tx-croad", "dirt01", "rd-1", "rd-4", "fig-8", "mud3", "hills", "m-grnd", "side-3"))
+        if (not all_tracks) or any(k in tlow for k in (
+            "13.", "79a.", "143.", "338.", "234.", "199.", "271.", "74a.", "43x.",
+            "24.", "126.", "29.", "239.", "379.", "bus", "hearse", "ambula", "copcar", "limo", "taxi",
+        )):
+            return 1024, 512
+        return 512, 256  # All ~600 AI CT.RES liveries: 4x PS2 res in crisp BC7 (~0.33 MB each!)
+    if cls in ("dirt", "asphalt") and (
+        tris >= (1200 if all_tracks else 800)
+        or (tris >= 600 and any(k in tlow for k in (
+            "an-road", "tx-croad", "dirt01", "dirt02", "dirt04", "rd-1", "rd-4",
+            "fig-8", "mud3", "hills", "m-grnd", "side-3", "mc-rd", "gl-dirt", "ko-drt1", "road1", "road2", "road5",
+        )))
     ):
-        return 2048, 2048  # 2K Primary Track Dirt!
+        return 2048, 2048  # 2K Primary Track Driving Surfaces!
     if cls in ("grass", "asphalt", "concrete", "wood", "hay", "rubber", "dirt") and (
-        tris >= 150 or grp in ("shared_wheels", "shared_race_props")
+        tris >= (400 if all_tracks else 150) or grp in ("shared_wheels", "shared_race_props")
     ):
-        return 1024, 1024  # 1K Secondary Track Surfaces & Props
-    return 512, 512  # 512 Minor / Shared Chassis / Distant Props
+        return 1024, 1024  # 1K Secondary Track Surfaces, Walls, Grass & Props
+    if all_tracks and tris < 80 and grp not in ("shared_wheels", "shared_race_props", "shared_vehicle_parts"):
+        return 256, 256  # 256 BC7 for tiny distant props (<80 tris) -> keeps entire 14-track game <= 1.6 GB!
+    return 512, 512  # 512 Medium Props & Shared Chassis
 
 
 def main():
     t0 = time.time()
-    ap = argparse.ArgumentParser(description="Validate & pack CC0 PBR Vertical Slice + Anoka Pilot")
+    ap = argparse.ArgumentParser(description="Validate & pack CC0 BC7 PBR Assets (Pilot or All-14-Tracks)")
     ap.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
+    ap.add_argument("--all-tracks", action="store_true", help="Pack ALL 14 retail tracks + ALL 37 vehicles in hardware BC7")
     ap.add_argument("--cc0", type=Path, default=DEFAULT_CC0)
     ap.add_argument("--sources", type=Path, default=DEFAULT_SOURCES)
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT_DIR)
     args = ap.parse_args()
+    if args.all_tracks and args.manifest == DEFAULT_MANIFEST:
+        args.manifest = ROOT / "tools" / "pbr_all_tracks_manifest.json"
 
     bin_path = ensure_fast_binary()
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
@@ -233,9 +245,10 @@ def main():
             subprocess.run([str(bin_path), "micro_cc0", dnrm, drgh, ddisp, "1024", "1024", str(micro_out)], check=True)
             print(f"[pbr_pack] Built 1K CC0 world micro-detail + REAL displacement overlay ({disp_slot}) -> {micro_out.name} ({micro_out.stat().st_size / (1024*1024):.1f} MB)")
 
-        # 2. Pack all Vertical-Slice + Anoka Pilot targets
-        targets = select_vertical_slice_entries(manifest)
-        print(f"[pbr_pack] Validating & packing {len(targets)} CC0 Vertical-Slice + Anoka Pilot assets...")
+        # 2. Pack all selected CC0 targets in hardware BC7 (EODHTX2)
+        targets = select_vertical_slice_entries(manifest, all_tracks=args.all_tracks)
+        mode_lbl = "All-14-Tracks + All-37-Vehicles" if args.all_tracks else "Vertical-Slice + Anoka Pilot"
+        print(f"[pbr_pack] Validating & packing {len(targets)} CC0 BC7 {mode_lbl} assets...", flush=True)
 
         rows = ["# indexKey\tpaletteKey\tw\th\ttex_name\tbible_class\trough\tmetal\tcoat\tnormal_str\tnrm_file\torm_file\talb_file\tuv_clamp"]
         total_bytes = micro_out.stat().st_size if micro_out.exists() else 0
@@ -268,7 +281,7 @@ def main():
                 k in tlow for k in ("540.", "bus", "bintr", "54a.", "60c.", "790.", "vh-")
             )
 
-            out_w, out_h = resolution_for_entry(e)
+            out_w, out_h = resolution_for_entry(e, all_tracks=args.all_tracks)
             counts_by_res[f"{out_w}x{out_h}"] = counts_by_res.get(f"{out_w}x{out_h}", 0) + 1
 
             w, h, rgba = load_disc_texture(disc, e["asset_id"])
@@ -332,8 +345,9 @@ def main():
                 elif b3["needs_delighting"] and cls in ("hay", "rubber", "dirt", "grass", "concrete", "wood"):
                     need_alb = True
 
-            stem = f"pbr_{idx:03d}_{ident['indexKey'][:8]}"
-            nrm_file = f"{stem}_nrm.htx"
+            need_nrm = (nrm_str > 0.001)
+            stem = f"pbr_{idx:04d}_{ident['indexKey'][:8]}"
+            nrm_file = f"{stem}_nrm.htx" if need_nrm else "-"
             orm_file = f"{stem}_orm.htx"
             alb_file = f"{stem}_alb.htx" if need_alb else "-"
 
@@ -353,7 +367,7 @@ def main():
                 f"{alb_lo:.1f}", f"{alb_hi:.1f}",
                 f"{slope_scale:.3f}",
                 str(ret_raw), col_arg,
-                str(args.out / nrm_file),
+                str(args.out / nrm_file) if need_nrm else "-",
                 str(args.out / orm_file),
                 str(args.out / alb_file) if need_alb else "-",
                 nrm_arg, rgh_arg, ao_arg, rst_arg,
@@ -361,9 +375,13 @@ def main():
             ]
             subprocess.run(cmd, check=True)
 
-            total_bytes += (args.out / nrm_file).stat().st_size + (args.out / orm_file).stat().st_size
+            total_bytes += (args.out / orm_file).stat().st_size
+            if need_nrm:
+                total_bytes += (args.out / nrm_file).stat().st_size
             if need_alb:
                 total_bytes += (args.out / alb_file).stat().st_size
+            if (idx + 1) % 200 == 0 or (idx + 1) == len(targets):
+                print(f"[pbr_pack]   packed {idx + 1}/{len(targets)} ({total_bytes / (1024*1024):.1f} MB, {time.time() - t0:.1f}s)", flush=True)
 
             uv_clamp = 0 if tile else 3
             rows.append("\t".join([

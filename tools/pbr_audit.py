@@ -960,28 +960,204 @@ def audit_shared_vehicle_parts(disc: Path, by_exact, by_ik):
     return results
 
 
+def audit_all_vehicles(disc: Path, by_exact, by_ik):
+    """Audit ALL 37 retail .CAR archives + ALL CT.RES vehicle liveries (Phase 4B full-game coverage)."""
+    car_dir = disc / "DATA" / "CAR"
+    ct_path = disc / "DATA" / "RES" / "CT.RES"
+    shared_archives = [disc / "DATA" / "RES" / f for f in ("HOBBYSET.RES", "RACE.RES", "PART.RES", "COMMON.RES", "GENESIS.RES")]
+    shared_dirs = {a: mb.directory(a) for a in shared_archives if a.is_file()}
+
+    results = []
+    seen_ids = set()
+
+    # 1. All 37 .CAR archives (unique chassis/interior/special vehicle textures: bus, hearse, limo, trailers, etc.)
+    for car_path in sorted(car_dir.glob("*.CAR")):
+        car_file = car_path.name
+        label = f"car_{car_path.stem.lower()}"
+        entries_dir = mb.directory(car_path)
+        paint = mb.vehicle_paint(disc, car_path, include_embedded=True)
+        mod_entry = next((e for e in entries_dir if e["name"].lower() == "low0.mod"), None)
+        if not mod_entry:
+            mod_entry = next((e for e in entries_dir if e["name"].lower().endswith(".mod")), None)
+        uv_stats = {}
+        part_textures = {}
+        if mod_entry:
+            try:
+                raw_mod, _ = mb.payload(car_path, mod_entry["name"], entries_dir, False)
+                mdl = ve.decode_model(raw_mod)
+                for pt in mdl["parts"]:
+                    tname = pt["texture"]
+                    if not tname or tname.lower() in ("-", ".tex"):
+                        continue
+                    accumulate_uv_stats(uv_stats, tname.lower(), pt["verts"], pt["tris"])
+                    part_textures[tname.lower()] = tname
+            except Exception:
+                pass
+        # Also catch any embedded .tex/.tm0 directly in the .CAR archive (e.g. BUS, TRAILER, HEARSE liveries!)
+        for e in entries_dir:
+            el = e["name"].lower()
+            if el.endswith((".tex", ".tm0")) and el not in part_textures:
+                part_textures[el] = e["name"]
+
+        for key, tname in sorted(part_textures.items()):
+            stem = os.path.splitext(tname)[0]
+            aid, resolved_name, raw = None, tname, None
+            cands = [(car_path, f"DATA/CAR/{car_file}", entries_dir)]
+            if paint and key in ("dpanel.tex", "panel.tex", "body.tex"):
+                pa = Path(paint["archive"])
+                cands.insert(0, (pa, "DATA/RES/CT.RES", mb.directory(pa)))
+            for sa, sd in shared_dirs.items():
+                cands.append((sa, f"DATA/RES/{sa.name}", sd))
+            for path, rel, d in cands:
+                names = [paint["asset"]] if (paint and path == Path(paint["archive"])) else [tname, stem + ".tm0"]
+                match = next((e for cand in names for e in d if e["name"].lower() == cand.lower()), None)
+                if match:
+                    aid = f"{rel}#{match['name']}"
+                    if aid in seen_ids:
+                        raw = None
+                        break
+                    raw, _ = mb.payload(path, match["name"], d, False)
+                    resolved_name = match["name"]
+                    break
+            if not raw or not aid or aid in seen_ids:
+                continue
+            seen_ids.add(aid)
+            try:
+                w, h, rgba, _ = decode_preview(raw)
+                ident = texture_identity(raw)
+            except Exception:
+                continue
+            mat_rec = lookup_material(by_exact, by_ik, ident)
+            scope = "car_livery" if (key in ("dpanel.tex", "panel.tex", "body.tex") or "DATA/RES/CT.RES" in aid) else "car_part"
+            _, prelim_delight = analyze_pixels(w, h, rgba, "concrete")
+            bible_cls, is_sign_decal, cls_reason = classify_material_bible(resolved_name, mat_rec, scope, prelim_delight)
+            alpha_info, delight_info = analyze_pixels(w, h, rgba, bible_cls)
+            uv_info = finalize_uv_stats(uv_stats.get(key))
+            if scope == "car_livery":
+                uv_info["uv_mode"] = "atlas"
+            bible = MATERIAL_BIBLE[bible_cls]
+            results.append({
+                "source_group": label,
+                "texture_name": f"{tname}->{resolved_name}" if resolved_name.lower() != tname.lower() else resolved_name,
+                "asset_id": aid,
+                "identity": ident,
+                "native_size": [w, h],
+                "material_table_match": mat_rec["id"] if mat_rec else None,
+                "material_table_surface": mat_rec["surface"] if mat_rec else None,
+                "bucket1_uv": uv_info,
+                "bucket1_alpha": alpha_info,
+                "bucket2_material_bible": {
+                    "class": bible_cls,
+                    "classification_reason": cls_reason,
+                    "is_sign_or_decal": is_sign_decal,
+                    "metallic_range": bible["metallic_range"],
+                    "roughness_range": bible["roughness_range"],
+                    "albedo_srgb_lum_clamp": bible["albedo_srgb_lum_clamp"],
+                    "clearcoat_range": bible["clearcoat_range"],
+                    "allow_normal_from_albedo": bible["allow_normal_from_albedo"] and (not is_sign_decal),
+                    "target_resolution": bible["target_resolution"],
+                },
+                "bucket3_delighting": delight_info,
+            })
+
+    # 2. ALL CT.RES car paint liveries (every player + AI derby paint scheme in the retail game!)
+    if ct_path.is_file():
+        ct_dir = mb.directory(ct_path)
+        dpanel_uv = {"uv_mode": "atlas", "tri_count": 800, "uv_bounds": [0.0, 0.0, 1.0, 1.0], "meters_per_tile": 2.0}
+        for match in ct_dir:
+            ml = match["name"].lower()
+            if not ml.endswith((".tm0", ".tex")):
+                continue
+            aid = f"DATA/RES/CT.RES#{match['name']}"
+            if aid in seen_ids:
+                continue
+            seen_ids.add(aid)
+            try:
+                raw, _ = mb.payload(ct_path, match["name"], ct_dir, False)
+                w, h, rgba, _ = decode_preview(raw)
+                ident = texture_identity(raw)
+            except Exception:
+                continue
+            mat_rec = lookup_material(by_exact, by_ik, ident)
+            alpha_info, delight_info = analyze_pixels(w, h, rgba, "car_paint")
+            bible = MATERIAL_BIBLE["car_paint"]
+            results.append({
+                "source_group": "all_ct_liveries",
+                "texture_name": match["name"],
+                "asset_id": aid,
+                "identity": ident,
+                "native_size": [w, h],
+                "material_table_match": mat_rec["id"] if mat_rec else None,
+                "material_table_surface": mat_rec["surface"] if mat_rec else None,
+                "bucket1_uv": dpanel_uv,
+                "bucket1_alpha": alpha_info,
+                "bucket2_material_bible": {
+                    "class": "car_paint",
+                    "classification_reason": "car_livery_ct_all",
+                    "is_sign_or_decal": True,
+                    "metallic_range": bible["metallic_range"],
+                    "roughness_range": bible["roughness_range"],
+                    "albedo_srgb_lum_clamp": bible["albedo_srgb_lum_clamp"],
+                    "clearcoat_range": bible["clearcoat_range"],
+                    "allow_normal_from_albedo": False,
+                    "target_resolution": 1024,
+                },
+                "bucket3_delighting": delight_info,
+            })
+    return results
+
+
+ALL_RETAIL_TRACKS = [
+    ("DATA/TRACKS/AFTON.TRK",    "woodly"),
+    ("DATA/TRACKS/ANOKA.TRK",    "anoka"),
+    ("DATA/TRACKS/BAXTER.TRK",   "baxter"),
+    ("DATA/TRACKS/BEMIDJI.TRK",  "bemidji"),
+    ("DATA/TRACKS/DENNISON.TRK", "dennison"),
+    ("DATA/TRACKS/DUNDAS.TRK",   "dundas"),
+    ("DATA/TRACKS/EAGAN.TRK",    "eagan"),
+    ("DATA/TRACKS/GILROY.TRK",   "gilroy"),
+    ("DATA/TRACKS/HASTINGS.TRK", "hastings"),
+    ("DATA/TRACKS/HOMEBASE.TRK", "homebase"),
+    ("DATA/TRACKS/KENYON.TRK",   "kenyon"),
+    ("DATA/TRACKS/MANKATO.TRK",  "mankato"),
+    ("DATA/TRACKS/SPRING_1.TRK", "spring1"),
+    ("DATA/TRACKS/WELCH.TRK",    "welch"),
+]
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Audit Layer 2A PBR Vertical Slice + Anoka Pilot (4 research buckets)")
+    ap = argparse.ArgumentParser(description="Audit Layer 2A / Phase 4B PBR Assets (4 research buckets)")
     ap.add_argument("--disc", type=Path, default=DEFAULT_DISC)
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    ap.add_argument("--all-tracks", action="store_true", help="Audit ALL 14 playable retail tracks + ALL 37 .CAR archives + ALL CT.RES liveries")
     args = ap.parse_args()
 
     by_exact, by_ik = load_material_table(MATERIAL_TABLE_INC)
     print(f"[pbr_audit] Loaded {len(by_exact)} exact keys from {MATERIAL_TABLE_INC.name}")
 
     entries = []
-    entries.extend(audit_hero_car(
-        args.disc, "HURRIC_1.CAR", "hero_car_hurricane",
-        ["296", "13", "79a", "143", "338", "234", "99", "8", "41", "232", "602", "790", "54a", "60c", "540"],
-        by_exact, by_ik,
-    ))
-    entries.extend(audit_shared_vehicle_parts(args.disc, by_exact, by_ik))
-    entries.extend(audit_wheels(args.disc, by_exact, by_ik))
-    entries.extend(audit_race_props(args.disc, by_exact, by_ik))
-    entries.extend(audit_track(args.disc, "DATA/TRACKS/AFTON.TRK", "woodly", by_exact, by_ik))
-    entries.extend(audit_track(args.disc, "DATA/TRACKS/HASTINGS.TRK", "hastings", by_exact, by_ik))
-    entries.extend(audit_track(args.disc, "DATA/TRACKS/WELCH.TRK", "welch", by_exact, by_ik))
-    entries.extend(audit_track(args.disc, "DATA/TRACKS/ANOKA.TRK", "anoka", by_exact, by_ik))
+    if args.all_tracks:
+        entries.extend(audit_all_vehicles(args.disc, by_exact, by_ik))
+        entries.extend(audit_shared_vehicle_parts(args.disc, by_exact, by_ik))
+        entries.extend(audit_wheels(args.disc, by_exact, by_ik))
+        entries.extend(audit_race_props(args.disc, by_exact, by_ik))
+        for rel_trk, lbl in ALL_RETAIL_TRACKS:
+            t_ents = audit_track(args.disc, rel_trk, lbl, by_exact, by_ik)
+            print(f"[pbr_audit]   track {lbl:10s}: {len(t_ents)} textures")
+            entries.extend(t_ents)
+    else:
+        entries.extend(audit_hero_car(
+            args.disc, "HURRIC_1.CAR", "hero_car_hurricane",
+            ["296", "13", "79a", "143", "338", "234", "99", "8", "41", "232", "602", "790", "54a", "60c", "540"],
+            by_exact, by_ik,
+        ))
+        entries.extend(audit_shared_vehicle_parts(args.disc, by_exact, by_ik))
+        entries.extend(audit_wheels(args.disc, by_exact, by_ik))
+        entries.extend(audit_race_props(args.disc, by_exact, by_ik))
+        entries.extend(audit_track(args.disc, "DATA/TRACKS/AFTON.TRK", "woodly", by_exact, by_ik))
+        entries.extend(audit_track(args.disc, "DATA/TRACKS/HASTINGS.TRK", "hastings", by_exact, by_ik))
+        entries.extend(audit_track(args.disc, "DATA/TRACKS/WELCH.TRK", "welch", by_exact, by_ik))
+        entries.extend(audit_track(args.disc, "DATA/TRACKS/ANOKA.TRK", "anoka", by_exact, by_ik))
 
     # Build summary stats
     class_counts = collections.Counter()

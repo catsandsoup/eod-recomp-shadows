@@ -1,248 +1,248 @@
-# indexKey	paletteKey	w	h	tex_name	bible_class	rough	metal	coat	normal_str	nrm_file	orm_file	alb_file
-d750bbea0d20f126	fd5d533b00f9f243	256	256	dash.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_000_d750bbea_nrm.htx	pbr_000_d750bbea_orm.htx	-
-b62ef600d074d874	c897b7035ed6c9a9	512	256	296.tm0	car_paint	0.58	0.00	0.04	0.00	pbr_001_b62ef600_nrm.htx	pbr_001_b62ef600_orm.htx	-
-1f71eda2fd64d086	8ce26cbfafcf80a6	256	128	296.tex	car_paint	0.58	0.00	0.04	0.00	pbr_002_1f71eda2_nrm.htx	pbr_002_1f71eda2_orm.htx	-
-c51b9a6f15147f04	834694509d74efc8	256	128	13.tex	car_paint	0.58	0.00	0.04	0.00	pbr_003_c51b9a6f_nrm.htx	pbr_003_c51b9a6f_orm.htx	-
-57e3a87108122cc7	0df60ec1ffedca74	512	256	13.tm0	car_paint	0.58	0.00	0.04	0.00	pbr_004_57e3a871_nrm.htx	pbr_004_57e3a871_orm.htx	-
-6dc705cbe70a6b9a	ad3913488831bfe3	256	128	79a.tex	car_paint	0.58	0.00	0.04	0.00	pbr_005_6dc705cb_nrm.htx	pbr_005_6dc705cb_orm.htx	-
-8145c19d8bac49d0	53a423301cd1c77b	512	256	79a.tm0	car_paint	0.58	0.00	0.04	0.00	pbr_006_8145c19d_nrm.htx	pbr_006_8145c19d_orm.htx	-
-530613d3722d4815	ed3ebbb2b2a5a34e	256	128	143.tex	car_paint	0.58	0.00	0.04	0.00	pbr_007_530613d3_nrm.htx	pbr_007_530613d3_orm.htx	-
-7808b960584c18e9	01d4546473c98b9b	512	256	143.tm0	car_paint	0.58	0.00	0.04	0.00	pbr_008_7808b960_nrm.htx	pbr_008_7808b960_orm.htx	-
-4ef16ec97fd3aa6b	b2ef5ea06dc37993	256	128	338.tex	car_paint	0.58	0.00	0.04	0.00	pbr_009_4ef16ec9_nrm.htx	pbr_009_4ef16ec9_orm.htx	-
-19df679634522392	5e3c349e46317faf	512	256	338.tm0	car_paint	0.58	0.00	0.04	0.00	pbr_010_19df6796_nrm.htx	pbr_010_19df6796_orm.htx	-
-8f35beec62d48996	2a4f5451da0f9a53	256	128	234.tex	car_paint	0.58	0.00	0.04	0.00	pbr_011_8f35beec_nrm.htx	pbr_011_8f35beec_orm.htx	-
-41db6e56b1956959	98305c6d91f2be3f	512	256	234.tm0	car_paint	0.58	0.00	0.04	0.00	pbr_012_41db6e56_nrm.htx	pbr_012_41db6e56_orm.htx	-
-b584c400399d24b6	21dd4880d548e8b4	256	128	99.tex	car_paint	0.58	0.00	0.04	0.00	pbr_013_b584c400_nrm.htx	pbr_013_b584c400_orm.htx	-
-6ac59aeb039d7077	4a33f5a42a1af20f	512	256	99.tm0	car_paint	0.58	0.00	0.04	0.00	pbr_014_6ac59aeb_nrm.htx	pbr_014_6ac59aeb_orm.htx	-
-7e57b075f79ff6eb	a6879094fe72794e	256	128	8.tex	car_paint	0.58	0.00	0.04	0.00	pbr_015_7e57b075_nrm.htx	pbr_015_7e57b075_orm.htx	-
-06aac516c8c6e5ed	a80e1fa3400b57c6	512	256	8.tm0	car_paint	0.58	0.00	0.04	0.00	pbr_016_06aac516_nrm.htx	pbr_016_06aac516_orm.htx	-
-63eafd3934b112c7	3d778723433b9a42	256	128	41.tex	car_paint	0.58	0.00	0.04	0.00	pbr_017_63eafd39_nrm.htx	pbr_017_63eafd39_orm.htx	-
-0371e0a20130a0b2	874b7f8e09ef6857	512	256	41.tm0	car_paint	0.58	0.00	0.04	0.00	pbr_018_0371e0a2_nrm.htx	pbr_018_0371e0a2_orm.htx	-
-995b998348d89f21	5f395863944827d6	256	128	232.tex	car_paint	0.58	0.00	0.04	0.00	pbr_019_995b9983_nrm.htx	pbr_019_995b9983_orm.htx	-
-b0e5dcd3a37152bf	60bb2c1ef547eb2a	512	256	232.tm0	car_paint	0.58	0.00	0.04	0.00	pbr_020_b0e5dcd3_nrm.htx	pbr_020_b0e5dcd3_orm.htx	-
-d1147126bdfbf2b9	64abc90593ab89f6	256	128	602.tex	car_paint	0.58	0.00	0.04	0.00	pbr_021_d1147126_nrm.htx	pbr_021_d1147126_orm.htx	-
-4d3275a12dc5ef04	715aab418178e45b	512	256	602.tm0	car_paint	0.58	0.00	0.04	0.00	pbr_022_4d3275a1_nrm.htx	pbr_022_4d3275a1_orm.htx	-
-b58630f94c980617	d729d5befdcb1eef	256	128	790.tex	car_paint	0.58	0.00	0.00	0.00	pbr_023_b58630f9_nrm.htx	pbr_023_b58630f9_orm.htx	-
-f3ab98101614ff8a	8e89bab67cb4c525	512	256	790.tm0	car_paint	0.58	0.00	0.00	0.00	pbr_024_f3ab9810_nrm.htx	pbr_024_f3ab9810_orm.htx	-
-7aa654f290d95f81	a6563e3d519fd7ac	256	128	54a.tex	car_paint	0.58	0.00	0.00	0.00	pbr_025_7aa654f2_nrm.htx	pbr_025_7aa654f2_orm.htx	-
-4e39068c7c87f047	c80183e867b8ba0c	512	256	54a.tm0	car_paint	0.58	0.00	0.00	0.00	pbr_026_4e39068c_nrm.htx	pbr_026_4e39068c_orm.htx	-
-cffac13c5165f729	575c71d627805bf9	256	128	60c.tex	car_paint	0.58	0.00	0.00	0.00	pbr_027_cffac13c_nrm.htx	pbr_027_cffac13c_orm.htx	-
-6fd6329408217967	9ff762f003228bcd	512	256	60c.tm0	car_paint	0.58	0.00	0.00	0.00	pbr_028_6fd63294_nrm.htx	pbr_028_6fd63294_orm.htx	-
-8d6f0b971417658e	d26ba445459bd740	256	128	540.tex	car_paint	0.58	0.00	0.00	0.00	pbr_029_8d6f0b97_nrm.htx	pbr_029_8d6f0b97_orm.htx	-
-d082b944e6aebf80	27de95e1fa95c0ee	512	256	540.tm0	car_paint	0.58	0.00	0.00	0.00	pbr_030_d082b944_nrm.htx	pbr_030_d082b944_orm.htx	-
-b630220eb9ddaf75	8e3c2c8796ec0e14	128	128	all_intr.tex	metal_rust	0.84	0.00	0.00	0.00	pbr_031_b630220e_nrm.htx	pbr_031_b630220e_orm.htx	-
-edd228d5ecc207b6	6a2b94866e7f3e7a	128	128	c_detail.tex	metal_rust	0.84	0.00	0.00	0.00	pbr_032_edd228d5_nrm.htx	pbr_032_edd228d5_orm.htx	-
-ecba29d5ea122021	9b2817973c52fa3d	32	32	chassis.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_033_ecba29d5_nrm.htx	pbr_033_ecba29d5_orm.htx	-
-0f8801b09559fc7d	086bb7ea92c36091	64	64	engine.tex	metal_rust	0.84	0.00	0.00	0.00	pbr_034_0f8801b0_nrm.htx	pbr_034_0f8801b0_orm.htx	-
-e0ae4db855b92c9b	f055e6d93bafcbb1	128	128	steer1.tex	rubber	0.86	0.00	0.00	0.00	pbr_035_e0ae4db8_nrm.htx	pbr_035_e0ae4db8_orm.htx	-
-822f5914a1e9c5e7	ab84ef0f9341ac5a	128	128	drvr_hlm.tex	concrete	0.88	0.00	0.00	0.00	pbr_036_822f5914_nrm.htx	pbr_036_822f5914_orm.htx	-
-8a1a192936c7dd80	2b9a6afe3ef977e8	128	128	bintr.tex	metal_rust	0.84	0.00	0.00	0.00	pbr_037_8a1a1929_nrm.htx	pbr_037_8a1a1929_orm.htx	-
-8dd6077581a3abce	a2527fafb837e3fc	128	128	obswall.tex	concrete	0.88	0.00	0.00	0.74	pbr_038_8dd60775_nrm.htx	pbr_038_8dd60775_orm.htx	-
-fb07ec781abbd55d	f3816f288d2b87eb	128	128	bustire.tex	rubber	0.86	0.00	0.00	0.72	pbr_039_fb07ec78_nrm.htx	pbr_039_fb07ec78_orm.htx	pbr_039_fb07ec78_alb.htx
-3d87fbeb13665686	7735490013eb1936	64	64	comtire.tex	rubber	0.86	0.00	0.00	0.72	pbr_040_3d87fbeb_nrm.htx	pbr_040_3d87fbeb_orm.htx	pbr_040_3d87fbeb_alb.htx
-0cf01e4fe3725261	860e74c1a1bfa8b5	64	64	mustire.tex	rubber	0.86	0.00	0.00	0.72	pbr_041_0cf01e4f_nrm.htx	pbr_041_0cf01e4f_orm.htx	pbr_041_0cf01e4f_alb.htx
-4209ade14e009553	c6e8cbf62408fb22	64	64	tire.tex	rubber	0.86	0.00	0.00	0.72	pbr_042_4209ade1_nrm.htx	pbr_042_4209ade1_orm.htx	pbr_042_4209ade1_alb.htx
-efbe76ca00d8efe3	cd0b9668a8960cfa	64	64	tread.tex	rubber	0.86	0.00	0.00	0.72	pbr_043_efbe76ca_nrm.htx	pbr_043_efbe76ca_orm.htx	pbr_043_efbe76ca_alb.htx
-5da32143c3618432	b84c4e8923c79eb9	128	128	ti-1.tex	rubber	0.86	0.00	0.00	0.72	pbr_044_5da32143_nrm.htx	pbr_044_5da32143_orm.htx	pbr_044_5da32143_alb.htx
-5c3cab6fdff8bfcd	a75c302458c76499	128	128	treader.tex	rubber	0.86	0.00	0.00	0.72	pbr_045_5c3cab6f_nrm.htx	pbr_045_5c3cab6f_orm.htx	pbr_045_5c3cab6f_alb.htx
-d07ee9d0bdf63480	b143b8e7b18c9640	128	128	w_tire2.tex	rubber	0.86	0.00	0.00	0.72	pbr_046_d07ee9d0_nrm.htx	pbr_046_d07ee9d0_orm.htx	pbr_046_d07ee9d0_alb.htx
-131bfec4e704add2	5a7a65a2f4a52b4c	64	64	blurtire.tex	rubber	0.86	0.00	0.00	0.72	pbr_047_131bfec4_nrm.htx	pbr_047_131bfec4_orm.htx	pbr_047_131bfec4_alb.htx
-4044d9c8faafdf4d	8b36ec7afe2aed1e	128	128	blurtire.tm0	rubber	0.86	0.00	0.00	0.72	pbr_048_4044d9c8_nrm.htx	pbr_048_4044d9c8_orm.htx	pbr_048_4044d9c8_alb.htx
-80d216e236f6327c	0fe4f170df09dafa	128	128	comtire.tm0	rubber	0.86	0.00	0.00	0.72	pbr_049_80d216e2_nrm.htx	pbr_049_80d216e2_orm.htx	pbr_049_80d216e2_alb.htx
-06c45d2293bc6ec9	2fd188366e0946e5	128	128	mustire.tm0	rubber	0.86	0.00	0.00	0.72	pbr_050_06c45d22_nrm.htx	pbr_050_06c45d22_orm.htx	pbr_050_06c45d22_alb.htx
-0336ec23235b8563	521d64cd6d5e5533	128	128	tire.tm0	rubber	0.86	0.00	0.00	0.72	pbr_051_0336ec23_nrm.htx	pbr_051_0336ec23_orm.htx	pbr_051_0336ec23_alb.htx
-1a747fa074e3295d	1b0ef2ece3f09959	64	64	w_cone2.tex	concrete	0.88	0.00	0.00	0.74	pbr_052_1a747fa0_nrm.htx	pbr_052_1a747fa0_orm.htx	pbr_052_1a747fa0_alb.htx
-b334757400bccee5	7fad7adc295c5ceb	128	128	w_frmwrk.tex	concrete	0.88	0.00	0.00	0.74	pbr_053_b3347574_nrm.htx	pbr_053_b3347574_orm.htx	pbr_053_b3347574_alb.htx
-3570c03323963189	b3957c656171f0d1	128	128	w_haytx.tex	hay	0.93	0.00	0.00	0.82	pbr_054_3570c033_nrm.htx	pbr_054_3570c033_orm.htx	pbr_054_3570c033_alb.htx
-a9def39f6b4cc313	8ae98fa5bdc1e993	256	256	w_haytx.tm0	hay	0.93	0.00	0.00	0.82	pbr_055_a9def39f_nrm.htx	pbr_055_a9def39f_orm.htx	pbr_055_a9def39f_alb.htx
-8f86fe7539b4d824	99f6d183e2229b0d	128	128	bale01.tex	hay	0.93	0.00	0.00	0.82	pbr_056_8f86fe75_nrm.htx	pbr_056_8f86fe75_orm.htx	pbr_056_8f86fe75_alb.htx
-ce00da99e1e6e721	e2f8cae3dfe5bb13	256	256	bale01.tm0	hay	0.93	0.00	0.00	0.82	pbr_057_ce00da99_nrm.htx	pbr_057_ce00da99_orm.htx	-
-32e4e18cf737354e	3802f29460ca9a80	128	128	bale02.tex	hay	0.93	0.00	0.00	0.82	pbr_058_32e4e18c_nrm.htx	pbr_058_32e4e18c_orm.htx	-
-b926a8191fd5290d	7d13c07080e63fe5	128	128	ew_barrel.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_059_b926a819_nrm.htx	pbr_059_b926a819_orm.htx	-
-ed84fec4820969e7	14967204ffcd29c5	128	128	w_hay-ti.tex	hay	0.93	0.00	0.00	0.82	pbr_060_ed84fec4_nrm.htx	pbr_060_ed84fec4_orm.htx	pbr_060_ed84fec4_alb.htx
-2be961709cc492c8	c9139c6a7d177566	128	128	w_haywag.tex	hay	0.93	0.00	0.00	0.82	pbr_061_2be96170_nrm.htx	pbr_061_2be96170_orm.htx	pbr_061_2be96170_alb.htx
-53e20383c7b3df30	e1b93374b119ad10	256	256	w_haywag.tm0	hay	0.93	0.00	0.00	0.82	pbr_062_53e20383_nrm.htx	pbr_062_53e20383_orm.htx	pbr_062_53e20383_alb.htx
-51f0fdb1c73a7668	712c060e816181fb	64	64	5-cab4.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_063_51f0fdb1_nrm.htx	pbr_063_51f0fdb1_orm.htx	-
-4ffca6974afb90f9	a88e7f3cc40dab2f	64	64	b-tire.tex	rubber	0.86	0.00	0.00	0.72	pbr_064_4ffca697_nrm.htx	pbr_064_4ffca697_orm.htx	pbr_064_4ffca697_alb.htx
-796b944bec11920f	63d322d87bafa310	128	128	b-tire2.tex	rubber	0.86	0.00	0.00	0.72	pbr_065_796b944b_nrm.htx	pbr_065_796b944b_orm.htx	pbr_065_796b944b_alb.htx
-dec7fc282c84b307	d9527c43a60bd7ca	64	64	dd-wood5.tex	wood	0.88	0.00	0.00	0.76	pbr_066_dec7fc28_nrm.htx	pbr_066_dec7fc28_orm.htx	pbr_066_dec7fc28_alb.htx
-77c175f807f266fd	8e4baafba7af1078	64	64	dd-wood6.tex	wood	0.88	0.00	0.00	0.76	pbr_067_77c175f8_nrm.htx	pbr_067_77c175f8_orm.htx	pbr_067_77c175f8_alb.htx
-ce68d0ce4ac1ed66	b665e3e133ceddef	128	128	dirt01.tex	dirt	0.93	0.00	0.00	0.66	pbr_068_ce68d0ce_nrm.htx	pbr_068_ce68d0ce_orm.htx	pbr_068_ce68d0ce_alb.htx
-704c40aa91243ae0	46a6de2628599c29	128	128	f-tire.tex	rubber	0.86	0.00	0.00	0.72	pbr_069_704c40aa_nrm.htx	pbr_069_704c40aa_orm.htx	pbr_069_704c40aa_alb.htx
-8f509cdf7181cfe2	e4cbdea484101256	128	128	fig-8.tex	dirt	0.93	0.00	0.00	0.60	pbr_070_8f509cdf_nrm.htx	pbr_070_8f509cdf_orm.htx	pbr_070_8f509cdf_alb.htx
-ed246a251bd2ac4a	48e37924a192b15c	128	128	fig-82.tex	dirt	0.93	0.00	0.00	0.60	pbr_071_ed246a25_nrm.htx	pbr_071_ed246a25_orm.htx	pbr_071_ed246a25_alb.htx
-fdd2828fe1e59272	05a93f51cf48847e	128	128	fig-83.tex	dirt	0.93	0.00	0.00	0.60	pbr_072_fdd2828f_nrm.htx	pbr_072_fdd2828f_orm.htx	pbr_072_fdd2828f_alb.htx
-ec220db9d29f90e0	3746f98bcbaf672f	128	128	grav-2.tex	dirt	0.93	0.00	0.00	0.60	pbr_073_ec220db9_nrm.htx	pbr_073_ec220db9_orm.htx	pbr_073_ec220db9_alb.htx
-d9ffafbae050b2b4	ec3fe08c6427fdba	128	128	hills.tex	dirt	0.93	0.00	0.00	0.60	pbr_074_d9ffafba_nrm.htx	pbr_074_d9ffafba_orm.htx	pbr_074_d9ffafba_alb.htx
-ca5b3e13d1c29241	0c09b09059d8ff0d	64	64	lod-f.tex	wood	0.88	0.00	0.00	0.76	pbr_075_ca5b3e13_nrm.htx	pbr_075_ca5b3e13_orm.htx	-
-13ed269887eb3910	568ef50f020fd768	128	128	m-fence2.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_076_13ed2698_nrm.htx	pbr_076_13ed2698_orm.htx	-
-5153b6f181e9ef4a	19f5274a913a9310	128	128	m-grnd.tex	dirt	0.93	0.00	0.00	0.60	pbr_077_5153b6f1_nrm.htx	pbr_077_5153b6f1_orm.htx	pbr_077_5153b6f1_alb.htx
-7d009fd18c82ac1a	ddc33061365c2969	128	128	mound.tex	dirt	0.93	0.00	0.00	0.60	pbr_078_7d009fd1_nrm.htx	pbr_078_7d009fd1_orm.htx	pbr_078_7d009fd1_alb.htx
-ade920c710f6582c	0e9def1e8bef3070	64	64	p-wood.tex	wood	0.88	0.00	0.00	0.76	pbr_079_ade920c7_nrm.htx	pbr_079_ade920c7_orm.htx	pbr_079_ade920c7_alb.htx
-acde479953e58a6d	b68c20b334818a89	128	128	r-tire.tex	rubber	0.86	0.00	0.00	0.72	pbr_080_acde4799_nrm.htx	pbr_080_acde4799_orm.htx	pbr_080_acde4799_alb.htx
-b7d85ae8d251fa21	ccddeffea93233e4	128	128	ramp-in.tex	dirt	0.93	0.00	0.00	0.60	pbr_081_b7d85ae8_nrm.htx	pbr_081_b7d85ae8_orm.htx	pbr_081_b7d85ae8_alb.htx
-815fdd7a476c595f	99a9054ef4602cef	64	64	ramp3.tex	dirt	0.93	0.00	0.00	0.66	pbr_082_815fdd7a_nrm.htx	pbr_082_815fdd7a_orm.htx	pbr_082_815fdd7a_alb.htx
-8bae11277eb98f64	e23fe5a98db53015	128	128	rd-1.tex	dirt	0.93	0.00	0.00	0.60	pbr_083_8bae1127_nrm.htx	pbr_083_8bae1127_orm.htx	pbr_083_8bae1127_alb.htx
-cebbb1eb93a5766b	47c312303515e48c	128	128	rd-4.tex	dirt	0.93	0.00	0.00	0.60	pbr_084_cebbb1eb_nrm.htx	pbr_084_cebbb1eb_orm.htx	pbr_084_cebbb1eb_alb.htx
-5da4965b9cf072fb	ab5f7cfb99ffcd1d	128	128	rd-5.tex	dirt	0.93	0.00	0.00	0.60	pbr_085_5da4965b_nrm.htx	pbr_085_5da4965b_orm.htx	pbr_085_5da4965b_alb.htx
-d7bdb85cd2ebc2a8	d1645e5044fee179	128	128	red.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_086_d7bdb85c_nrm.htx	pbr_086_d7bdb85c_orm.htx	-
-4b8324f205305569	1344c31d18e2e580	128	128	sand-p3.tex	dirt	0.93	0.00	0.00	0.60	pbr_087_4b8324f2_nrm.htx	pbr_087_4b8324f2_orm.htx	pbr_087_4b8324f2_alb.htx
-b7a4b05205232025	176da1f691cbdc6f	128	128	side1.tex	dirt	0.93	0.00	0.00	0.60	pbr_088_b7a4b052_nrm.htx	pbr_088_b7a4b052_orm.htx	pbr_088_b7a4b052_alb.htx
-e5ce7244b4a51f2c	744b36be6afa56f7	64	64	trunk3.tex	wood	0.88	0.00	0.00	0.76	pbr_089_e5ce7244_nrm.htx	pbr_089_e5ce7244_orm.htx	pbr_089_e5ce7244_alb.htx
-43de36e82e64716e	42a4562693bede9f	128	128	vh-1low.tex	car_paint	0.58	0.00	0.00	0.00	pbr_090_43de36e8_nrm.htx	pbr_090_43de36e8_orm.htx	-
-78583d23189aafc1	fe9656eef90ed03a	128	128	vh-2low.tex	car_paint	0.58	0.00	0.00	0.00	pbr_091_78583d23_nrm.htx	pbr_091_78583d23_orm.htx	-
-c0cae31166a3b7fa	e1a6bb197a0ebbd3	128	128	4-trail.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_092_c0cae311_nrm.htx	pbr_092_c0cae311_orm.htx	-
-e8352efabcb02970	831a62eb10905319	128	128	dd-wood6.tex	wood	0.88	0.00	0.00	0.76	pbr_093_e8352efa_nrm.htx	pbr_093_e8352efa_orm.htx	pbr_093_e8352efa_alb.htx
-091d85802c8c21ab	841eee8943de1dcf	128	128	dirt01.tex	dirt	0.93	0.00	0.00	0.66	pbr_094_091d8580_nrm.htx	pbr_094_091d8580_orm.htx	pbr_094_091d8580_alb.htx
-395573173aebe4d6	6d99733f7577ef91	128	128	fig-8.tex	dirt	0.93	0.00	0.00	0.60	pbr_095_39557317_nrm.htx	pbr_095_39557317_orm.htx	pbr_095_39557317_alb.htx
-7bedfae27b0a01fb	1416d286489ebe7d	128	128	fig-82.tex	dirt	0.93	0.00	0.00	0.60	pbr_096_7bedfae2_nrm.htx	pbr_096_7bedfae2_orm.htx	pbr_096_7bedfae2_alb.htx
-b5a056219a317127	176f08d9870c2606	128	128	grail2.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_097_b5a05621_nrm.htx	pbr_097_b5a05621_orm.htx	-
-32103ee3e5c41151	7d7b575857c89d1c	128	128	l-flag.tex	concrete	0.88	0.00	0.00	0.00	pbr_098_32103ee3_nrm.htx	pbr_098_32103ee3_orm.htx	-
-399e3e73f75755e6	cf6218707764f30b	128	128	mud3.tex	dirt	0.93	0.00	0.00	0.60	pbr_099_399e3e73_nrm.htx	pbr_099_399e3e73_orm.htx	pbr_099_399e3e73_alb.htx
-9323fc8f3e7761b8	9992f4d79ff2bf31	128	128	ramp3.tex	wood	0.88	0.00	0.00	0.76	pbr_100_9323fc8f_nrm.htx	pbr_100_9323fc8f_orm.htx	pbr_100_9323fc8f_alb.htx
-69a48ec04efe2fb3	6e739d5b35758474	128	128	rd-1.tex	dirt	0.93	0.00	0.00	0.60	pbr_101_69a48ec0_nrm.htx	pbr_101_69a48ec0_orm.htx	pbr_101_69a48ec0_alb.htx
-876011865c2a0afe	26d7ba4a87a5e7c6	128	128	rd-4.tex	grass	0.91	0.00	0.00	0.72	pbr_102_87601186_nrm.htx	pbr_102_87601186_orm.htx	pbr_102_87601186_alb.htx
-a62c5d9ffa2141cb	8ccd79338ebf72ae	128	128	road2.tex	asphalt	0.86	0.00	0.00	0.72	pbr_103_a62c5d9f_nrm.htx	pbr_103_a62c5d9f_orm.htx	pbr_103_a62c5d9f_alb.htx
-320ec87443a91206	8ad9e28082181c47	128	128	side-3.tex	grass	0.91	0.00	0.00	0.72	pbr_104_320ec874_nrm.htx	pbr_104_320ec874_orm.htx	pbr_104_320ec874_alb.htx
-b3adc58c3c7c0d81	6e3a3ce04ec2b1e4	128	128	side.tex	grass	0.91	0.00	0.00	0.72	pbr_105_b3adc58c_nrm.htx	pbr_105_b3adc58c_orm.htx	pbr_105_b3adc58c_alb.htx
-5501072f3d93cde5	a7650ea2889befb8	128	128	ve-fncet.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_106_5501072f_nrm.htx	pbr_106_5501072f_orm.htx	-
-e44a3f0cbfcefa41	c3ce5a7ae1dfec68	128	128	wall3.tex	concrete	0.88	0.00	0.00	0.74	pbr_107_e44a3f0c_nrm.htx	pbr_107_e44a3f0c_orm.htx	pbr_107_e44a3f0c_alb.htx
-003ad71392e0fca8	8c88c39786c6b6ac	128	128	dd-wood5.tex	wood	0.88	0.00	0.00	0.76	pbr_108_003ad713_nrm.htx	pbr_108_003ad713_orm.htx	pbr_108_003ad713_alb.htx
-e59ffa19f15fa6aa	0b8579aa92cee5f1	128	128	dirt01.tex	dirt	0.93	0.00	0.00	0.60	pbr_109_e59ffa19_nrm.htx	pbr_109_e59ffa19_orm.htx	pbr_109_e59ffa19_alb.htx
-982d83942acaa711	931b132e48ca2840	128	128	fig-83.tex	dirt	0.93	0.00	0.00	0.60	pbr_110_982d8394_nrm.htx	pbr_110_982d8394_orm.htx	pbr_110_982d8394_alb.htx
-431af89cdea2cf01	41e6f9d036ce37d5	128	128	grass2.tex	grass	0.91	0.00	0.00	0.72	pbr_111_431af89c_nrm.htx	pbr_111_431af89c_orm.htx	pbr_111_431af89c_alb.htx
-892931404914e4a6	1eb4d0442793a745	64	64	m-roof1.tex	wood	0.88	0.00	0.00	0.00	pbr_112_89293140_nrm.htx	pbr_112_89293140_orm.htx	-
-3889071e315a753e	75f4dde8402ea1b7	128	128	m-wall1.tex	wood	0.88	0.00	0.00	0.76	pbr_113_3889071e_nrm.htx	pbr_113_3889071e_orm.htx	-
-e172105586f266dc	f399fc48d0d2d437	128	128	rd-side.tex	grass	0.91	0.00	0.00	0.72	pbr_114_e1721055_nrm.htx	pbr_114_e1721055_orm.htx	pbr_114_e1721055_alb.htx
-bcf39767423be158	49d44f7014040b70	128	128	road-o.tex	dirt	0.93	0.00	0.00	0.60	pbr_115_bcf39767_nrm.htx	pbr_115_bcf39767_orm.htx	pbr_115_bcf39767_alb.htx
-7ad175fcb135a796	57e0b5a84c7fba59	128	128	4-trail.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_116_7ad175fc_nrm.htx	pbr_116_7ad175fc_orm.htx	-
-83ce5702ca244148	74e1c481b9ad8fc7	128	128	airstrem.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_117_83ce5702_nrm.htx	pbr_117_83ce5702_orm.htx	-
-1a71ae587cbd2c41	8a06d9529f603499	128	128	an-bld01.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_118_1a71ae58_nrm.htx	pbr_118_1a71ae58_orm.htx	-
-4de4eb1c408f9f73	ff7cca47ff6b3065	128	128	an-bth01.tex	concrete	0.88	0.00	0.00	0.74	pbr_119_4de4eb1c_nrm.htx	pbr_119_4de4eb1c_orm.htx	pbr_119_4de4eb1c_alb.htx
-7fca4cf92292d1ae	9fc4fe6f9d03986b	128	128	an-bth02.tex	concrete	0.88	0.00	0.00	0.74	pbr_120_7fca4cf9_nrm.htx	pbr_120_7fca4cf9_orm.htx	pbr_120_7fca4cf9_alb.htx
-23e9f1ca6b194799	2c901ad79582c9f0	128	128	an-bth03.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_121_23e9f1ca_nrm.htx	pbr_121_23e9f1ca_orm.htx	-
-d9601cb6a45c606f	0a9f1796eaba9a6e	128	128	an-fen02.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_122_d9601cb6_nrm.htx	pbr_122_d9601cb6_orm.htx	-
-afa45a5540c926b6	dd54ddfc5a00242a	128	128	an-flt01.tex	concrete	0.88	0.00	0.00	0.74	pbr_123_afa45a55_nrm.htx	pbr_123_afa45a55_orm.htx	pbr_123_afa45a55_alb.htx
-02e94694c82f5f55	b86e7aee86213c38	128	128	an-gar.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_124_02e94694_nrm.htx	pbr_124_02e94694_orm.htx	-
-7866f3ecf6368b1c	d0400e5a61036412	128	128	an-grs02.tex	grass	0.91	0.00	0.00	0.72	pbr_125_7866f3ec_nrm.htx	pbr_125_7866f3ec_orm.htx	pbr_125_7866f3ec_alb.htx
-f6d00953c2899665	e8c18d984a208a72	128	128	an-grs03.tex	grass	0.91	0.00	0.00	0.72	pbr_126_f6d00953_nrm.htx	pbr_126_f6d00953_orm.htx	-
-3261bdf03cc84f94	7414d892e2a05ceb	128	128	an-grs04.tex	grass	0.91	0.00	0.00	0.72	pbr_127_3261bdf0_nrm.htx	pbr_127_3261bdf0_orm.htx	pbr_127_3261bdf0_alb.htx
-51a016e93c966877	f8108ba610c7fddb	128	128	an-grs05.tex	grass	0.91	0.00	0.00	0.72	pbr_128_51a016e9_nrm.htx	pbr_128_51a016e9_orm.htx	pbr_128_51a016e9_alb.htx
-62d7526134b67989	76c370352570e412	128	128	an-grs06.tex	grass	0.91	0.00	0.00	0.72	pbr_129_62d75261_nrm.htx	pbr_129_62d75261_orm.htx	pbr_129_62d75261_alb.htx
-e82df10a6dfc1451	75ab9aa8948d81b4	128	128	an-grs07.tex	grass	0.91	0.00	0.00	0.72	pbr_130_e82df10a_nrm.htx	pbr_130_e82df10a_orm.htx	pbr_130_e82df10a_alb.htx
-efefd9e5dbb9362f	a88b15dfc01c1df7	128	128	an-rail.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_131_efefd9e5_nrm.htx	pbr_131_efefd9e5_orm.htx	-
-77980f367ab75f7d	92ec8872acb6ce45	64	64	an-ral01.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_132_77980f36_nrm.htx	pbr_132_77980f36_orm.htx	-
-8675eafd3751ba50	73c7f7caab213fe8	128	128	an-road1.tex	dirt	0.93	0.00	0.00	0.66	pbr_133_8675eafd_nrm.htx	pbr_133_8675eafd_orm.htx	pbr_133_8675eafd_alb.htx
-aa91116016db11c1	8c2fef0e7371d5e9	128	128	an-road2.tex	dirt	0.93	0.00	0.00	0.60	pbr_134_aa911160_nrm.htx	pbr_134_aa911160_orm.htx	pbr_134_aa911160_alb.htx
-705b1b8f32bac15f	c6e7948629840a69	128	128	an-trd04.tex	wood	0.88	0.00	0.00	0.76	pbr_135_705b1b8f_nrm.htx	pbr_135_705b1b8f_orm.htx	pbr_135_705b1b8f_alb.htx
-72d0d577cb40436f	c798e614c885311c	128	128	an-vh1.tex	car_paint	0.58	0.00	0.04	0.00	pbr_136_72d0d577_nrm.htx	pbr_136_72d0d577_orm.htx	-
-46ed015e4aac7c54	8cc740e773107cb1	128	128	an-wal01.tex	concrete	0.88	0.00	0.00	0.74	pbr_137_46ed015e_nrm.htx	pbr_137_46ed015e_orm.htx	pbr_137_46ed015e_alb.htx
-60840de0ca978788	7f7172b29e711368	128	128	an-wal02.tex	concrete	0.88	0.00	0.00	0.74	pbr_138_60840de0_nrm.htx	pbr_138_60840de0_orm.htx	pbr_138_60840de0_alb.htx
-9abdf24860906350	9433dfd659fb2ac1	128	128	an-wal05.tex	concrete	0.88	0.00	0.00	0.74	pbr_139_9abdf248_nrm.htx	pbr_139_9abdf248_orm.htx	pbr_139_9abdf248_alb.htx
-2f00e85d1018757d	f8462872467c98e2	128	128	an-wood1.tex	wood	0.88	0.00	0.00	0.76	pbr_140_2f00e85d_nrm.htx	pbr_140_2f00e85d_orm.htx	pbr_140_2f00e85d_alb.htx
-b56375379c9c560a	ab20f6e748533666	128	128	an-wood2.tex	wood	0.88	0.00	0.00	0.76	pbr_141_b5637537_nrm.htx	pbr_141_b5637537_orm.htx	pbr_141_b5637537_alb.htx
-4956afa0a3dc3159	66959a580baa4225	128	128	an-wood3.tex	wood	0.88	0.00	0.00	0.76	pbr_142_4956afa0_nrm.htx	pbr_142_4956afa0_orm.htx	pbr_142_4956afa0_alb.htx
-1a48b49614556260	7f280330f2d81a7b	128	128	at-wall1.tex	wood	0.88	0.00	0.00	0.76	pbr_143_1a48b496_nrm.htx	pbr_143_1a48b496_orm.htx	pbr_143_1a48b496_alb.htx
-f48cb0824504d73a	93ffc1b2120e432e	128	128	b1.tex	concrete	0.88	0.00	0.00	0.00	pbr_144_f48cb082_nrm.htx	pbr_144_f48cb082_orm.htx	-
-f76d4c9bb6e3c98a	22bb20f47c54166b	128	128	b2.tex	concrete	0.88	0.00	0.00	0.00	pbr_145_f76d4c9b_nrm.htx	pbr_145_f76d4c9b_orm.htx	-
-57bf86d7f5bca920	b88c418e3ad27423	128	128	b3.tex	concrete	0.88	0.00	0.00	0.00	pbr_146_57bf86d7_nrm.htx	pbr_146_57bf86d7_orm.htx	-
-fb36a4485a2da886	e6ff1a6c352b626a	128	128	b4.tex	concrete	0.88	0.00	0.00	0.00	pbr_147_fb36a448_nrm.htx	pbr_147_fb36a448_orm.htx	-
-7fb683d7c072af93	ed5ce1a268e59d2f	128	128	b7.tex	concrete	0.88	0.00	0.00	0.00	pbr_148_7fb683d7_nrm.htx	pbr_148_7fb683d7_orm.htx	-
-b628f0af97d69e80	e6e33404a06e11a8	128	128	b9.tex	concrete	0.88	0.00	0.00	0.00	pbr_149_b628f0af_nrm.htx	pbr_149_b628f0af_orm.htx	-
-0fa7c9f4dedea068	136afb03e8cb6a4e	128	128	bannerbg.tex	concrete	0.88	0.00	0.00	0.00	pbr_150_0fa7c9f4_nrm.htx	pbr_150_0fa7c9f4_orm.htx	-
-1805fb2cfe9f8432	0ab2da8f0817c2cf	128	128	bannrtmp.tex	concrete	0.88	0.00	0.00	0.00	pbr_151_1805fb2c_nrm.htx	pbr_151_1805fb2c_orm.htx	-
-0f7b468085993674	f09b63a829d53a2f	128	128	briknite.tex	concrete	0.88	0.00	0.00	0.74	pbr_152_0f7b4680_nrm.htx	pbr_152_0f7b4680_orm.htx	pbr_152_0f7b4680_alb.htx
-90879f4135be7e67	755dd3e31c1cb8a6	128	128	brush.tex	wood	0.88	0.00	0.00	0.76	pbr_153_90879f41_nrm.htx	pbr_153_90879f41_orm.htx	pbr_153_90879f41_alb.htx
-417782458333551c	e83583b269b29a74	128	128	brush2.tex	wood	0.88	0.00	0.00	0.76	pbr_154_41778245_nrm.htx	pbr_154_41778245_orm.htx	pbr_154_41778245_alb.htx
-6227c8f06390f98b	96b466b5ffe77b67	128	128	chair1.tex	concrete	0.88	0.00	0.00	0.74	pbr_155_6227c8f0_nrm.htx	pbr_155_6227c8f0_orm.htx	-
-64990f19eda44b5f	c80ca29a23a9a178	128	128	cooler.tex	concrete	0.88	0.00	0.00	0.74	pbr_156_64990f19_nrm.htx	pbr_156_64990f19_orm.htx	pbr_156_64990f19_alb.htx
-7cd568b11e667808	42391f4a2d04883f	128	128	corkbor3.tex	concrete	0.88	0.00	0.00	0.00	pbr_157_7cd568b1_nrm.htx	pbr_157_7cd568b1_orm.htx	-
-d926e60ccddece67	8d4db7bc7d307d92	64	64	da-curt.tex	concrete	0.88	0.00	0.00	0.74	pbr_158_d926e60c_nrm.htx	pbr_158_d926e60c_orm.htx	pbr_158_d926e60c_alb.htx
-3e1199d9b48bd6b6	5c36d7759fb63273	128	128	dd-bill5.tex	concrete	0.88	0.00	0.00	0.00	pbr_159_3e1199d9_nrm.htx	pbr_159_3e1199d9_orm.htx	-
-7b0d920edc08b38d	f2e866cde1dbcec5	128	128	dd-bill8.tex	concrete	0.88	0.00	0.00	0.00	pbr_160_7b0d920e_nrm.htx	pbr_160_7b0d920e_orm.htx	-
-c6717c03a4a2be15	cb525aca241ea6cd	128	128	dd-fsnd.tex	concrete	0.88	0.00	0.00	0.00	pbr_161_c6717c03_nrm.htx	pbr_161_c6717c03_orm.htx	-
-b785195e3fc94506	96c3a0536eeeffe8	128	128	dd-path3.tex	dirt	0.93	0.00	0.00	0.60	pbr_162_b785195e_nrm.htx	pbr_162_b785195e_orm.htx	pbr_162_b785195e_alb.htx
-118cd21dbf7d5fe4	448a2971585c0ab8	128	128	dd-road9.tex	grass	0.91	0.00	0.00	0.72	pbr_163_118cd21d_nrm.htx	pbr_163_118cd21d_orm.htx	pbr_163_118cd21d_alb.htx
-95f561bc2bdfd876	00f9df477b077183	128	128	dd-wood5.tex	wood	0.88	0.00	0.00	0.76	pbr_164_95f561bc_nrm.htx	pbr_164_95f561bc_orm.htx	pbr_164_95f561bc_alb.htx
-5ba8ad0a5f03fdb4	177363e56070dd52	128	128	dwall.tex	concrete	0.88	0.00	0.00	0.74	pbr_165_5ba8ad0a_nrm.htx	pbr_165_5ba8ad0a_orm.htx	pbr_165_5ba8ad0a_alb.htx
-0b0b2ab2ad6677fc	db60ea7fa78d319f	64	64	elecalpa.tex	concrete	0.88	0.00	0.00	0.00	pbr_166_0b0b2ab2_nrm.htx	pbr_166_0b0b2ab2_orm.htx	-
-6fde94606a32bbc7	3de65c1775664124	128	128	elecboxs.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_167_6fde9460_nrm.htx	pbr_167_6fde9460_orm.htx	-
-bd9c0433e69a6f40	32cdf7e10ec281d6	128	128	electwir.tex	concrete	0.88	0.00	0.00	0.74	pbr_168_bd9c0433_nrm.htx	pbr_168_bd9c0433_orm.htx	pbr_168_bd9c0433_alb.htx
-dd87c1d39386beaf	919db59600480d6e	128	128	fencech2.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_169_dd87c1d3_nrm.htx	pbr_169_dd87c1d3_orm.htx	-
-bd7f2d7ae9e744c0	7782a79df9c5a28d	128	128	fencweed.tex	wood	0.88	0.00	0.00	0.76	pbr_170_bd7f2d7a_nrm.htx	pbr_170_bd7f2d7a_orm.htx	pbr_170_bd7f2d7a_alb.htx
-e01ae59534c4cec9	7fcc603e1d72df71	128	128	fn2.tex	wood	0.88	0.00	0.00	0.76	pbr_171_e01ae595_nrm.htx	pbr_171_e01ae595_orm.htx	pbr_171_e01ae595_alb.htx
-0ae33d1bcad6f488	d5e4bacc60b5c253	64	64	fn3.tex	wood	0.88	0.00	0.00	0.76	pbr_172_0ae33d1b_nrm.htx	pbr_172_0ae33d1b_orm.htx	-
-cf3238f4283ac9cc	dbe3a06c04b28c66	128	128	fncalpa.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_173_cf3238f4_nrm.htx	pbr_173_cf3238f4_orm.htx	-
-be85b14c3052b084	fee1686e6cf288dd	128	128	guardral.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_174_be85b14c_nrm.htx	pbr_174_be85b14c_orm.htx	-
-9a06dd06f149a877	58cd4400c1f44670	128	128	icebin.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_175_9a06dd06_nrm.htx	pbr_175_9a06dd06_orm.htx	-
-ee97688cb97602c1	496fbfc8b2ec4a98	128	128	ivyleeg.tex	concrete	0.88	0.00	0.00	0.74	pbr_176_ee97688c_nrm.htx	pbr_176_ee97688c_orm.htx	pbr_176_ee97688c_alb.htx
-d88b3036dafad234	d5ad9c95adb556eb	128	128	ko-drt1.tex	dirt	0.93	0.00	0.00	0.66	pbr_177_d88b3036_nrm.htx	pbr_177_d88b3036_orm.htx	pbr_177_d88b3036_alb.htx
-62ebf6dff8caa79d	89a17e9f7301f7d7	128	128	ko-drt2.tex	dirt	0.93	0.00	0.00	0.60	pbr_178_62ebf6df_nrm.htx	pbr_178_62ebf6df_orm.htx	pbr_178_62ebf6df_alb.htx
-f7328bfd215066e4	3e4eadead1c58bd3	128	128	lpole1.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_179_f7328bfd_nrm.htx	pbr_179_f7328bfd_orm.htx	-
-b2d1ddb55084231d	073e5d8a17ed8192	128	128	ma-bsig.tex	concrete	0.88	0.00	0.00	0.00	pbr_180_b2d1ddb5_nrm.htx	pbr_180_b2d1ddb5_orm.htx	-
-762db431f039b480	2eee0b2ad9a5c946	128	128	ma-lite3.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_181_762db431_nrm.htx	pbr_181_762db431_orm.htx	-
-8434d5d70b4ff960	938e94c5e308ad43	128	128	ma-tree2.tex	wood	0.88	0.00	0.00	0.76	pbr_182_8434d5d7_nrm.htx	pbr_182_8434d5d7_orm.htx	pbr_182_8434d5d7_alb.htx
-59288179e0ebb1ef	cd3764de62f8fc53	128	128	ph-gstdb.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_183_59288179_nrm.htx	pbr_183_59288179_orm.htx	-
-c458afb11c6000f5	9bfef36f35f86f08	128	128	ph-port.tex	concrete	0.88	0.00	0.00	0.74	pbr_184_c458afb1_nrm.htx	pbr_184_c458afb1_orm.htx	pbr_184_c458afb1_alb.htx
-647483d517ac5ef1	fb146cd3a91448d8	32	32	ph-spkr3.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_185_647483d5_nrm.htx	pbr_185_647483d5_orm.htx	-
-74777825a077daf3	9b13abddece93644	128	128	pline2.tex	rubber	0.86	0.00	0.00	0.72	pbr_186_74777825_nrm.htx	pbr_186_74777825_orm.htx	pbr_186_74777825_alb.htx
-b6af2cb12e548e1b	b02943bcd7d1e0c0	128	128	polbarn2.tex	wood	0.88	0.00	0.00	0.76	pbr_187_b6af2cb1_nrm.htx	pbr_187_b6af2cb1_orm.htx	-
-f493719a35a3d34b	13e851b61344cc17	128	128	powr_pol.tex	wood	0.88	0.00	0.00	0.76	pbr_188_f493719a_nrm.htx	pbr_188_f493719a_orm.htx	pbr_188_f493719a_alb.htx
-958d2f3ca85916f7	0e441dfb0fcc2fbd	128	128	ptstrip.tex	concrete	0.88	0.00	0.00	0.00	pbr_189_958d2f3c_nrm.htx	pbr_189_958d2f3c_orm.htx	-
-9a0b4340137ab500	635dadb2de25e70d	128	128	ptstrip2.tex	concrete	0.88	0.00	0.00	0.00	pbr_190_9a0b4340_nrm.htx	pbr_190_9a0b4340_orm.htx	-
-80263073f41f9c16	d5bf393ea5fe49eb	32	32	r2.tex	concrete	0.88	0.00	0.00	0.00	pbr_191_80263073_nrm.htx	pbr_191_80263073_orm.htx	-
-ac3c5de0e09ff379	67d0011847d8709b	32	32	ramp3.tex	concrete	0.88	0.00	0.00	0.74	pbr_192_ac3c5de0_nrm.htx	pbr_192_ac3c5de0_orm.htx	pbr_192_ac3c5de0_alb.htx
-21bd66f3a4bd94c9	717919ff1f4ae603	64	64	ramp4.tex	concrete	0.88	0.00	0.00	0.74	pbr_193_21bd66f3_nrm.htx	pbr_193_21bd66f3_orm.htx	pbr_193_21bd66f3_alb.htx
-83370e2b454e5c98	ea4c806cde1f6478	64	64	ramp6.tex	concrete	0.88	0.00	0.00	0.74	pbr_194_83370e2b_nrm.htx	pbr_194_83370e2b_orm.htx	pbr_194_83370e2b_alb.htx
-e896b1d4dcdda53c	04f3df3714a93167	128	128	rampb1.tex	wood	0.88	0.00	0.00	0.76	pbr_195_e896b1d4_nrm.htx	pbr_195_e896b1d4_orm.htx	-
-cd1da05e2e692fb0	5aad148e55974afa	128	128	rampdrt1.tex	dirt	0.93	0.00	0.00	0.66	pbr_196_cd1da05e_nrm.htx	pbr_196_cd1da05e_orm.htx	pbr_196_cd1da05e_alb.htx
-ebf9dec8dfaa94ad	b3aecbd68d4695f5	128	128	river.tex	concrete	0.88	0.00	0.00	0.00	pbr_197_ebf9dec8_nrm.htx	pbr_197_ebf9dec8_orm.htx	-
-a04e1072a0a8e886	6d9f2a305cc00877	128	128	road4.tex	asphalt	0.86	0.00	0.00	0.72	pbr_198_a04e1072_nrm.htx	pbr_198_a04e1072_orm.htx	pbr_198_a04e1072_alb.htx
-df59926896cfcfd7	3fea0c6926e279dd	128	128	road6mfr.tex	dirt	0.93	0.00	0.00	0.60	pbr_199_df599268_nrm.htx	pbr_199_df599268_orm.htx	pbr_199_df599268_alb.htx
-98635d46670c1db1	676ef154cfd15ff8	128	128	scoreoff.tex	concrete	0.88	0.00	0.00	0.00	pbr_200_98635d46_nrm.htx	pbr_200_98635d46_orm.htx	-
-21c456e5457c0ed5	e9d4aed27447f3a9	128	128	shed_1.tex	wood	0.88	0.00	0.00	0.76	pbr_201_21c456e5_nrm.htx	pbr_201_21c456e5_orm.htx	pbr_201_21c456e5_alb.htx
-f750445a2c05261c	22dec2463e1d2279	128	128	shed_1sd.tex	wood	0.88	0.00	0.00	0.76	pbr_202_f750445a_nrm.htx	pbr_202_f750445a_orm.htx	pbr_202_f750445a_alb.htx
-d32763b1c86e0239	bc6f0fd2a3af5600	128	128	sidwalk2.tex	concrete	0.88	0.00	0.00	0.74	pbr_203_d32763b1_nrm.htx	pbr_203_d32763b1_orm.htx	pbr_203_d32763b1_alb.htx
-fb97d90727084bdc	1af73e2171ff5f30	128	128	sign01.tex	concrete	0.88	0.00	0.00	0.00	pbr_204_fb97d907_nrm.htx	pbr_204_fb97d907_orm.htx	-
-401d59e5b6425d9c	9d57a5517fd1cc82	128	128	signwarn.tex	concrete	0.88	0.00	0.00	0.00	pbr_205_401d59e5_nrm.htx	pbr_205_401d59e5_orm.htx	-
-239562df02adbb0f	f02676169f34dc6c	128	128	sodavend.tex	concrete	0.88	0.00	0.00	0.00	pbr_206_239562df_nrm.htx	pbr_206_239562df_orm.htx	-
-a7f5ddd26fe27d97	c124cb91ec902a7a	64	64	stand6.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_207_a7f5ddd2_nrm.htx	pbr_207_a7f5ddd2_orm.htx	-
-038bf00a3954a417	c3fa8d737a55e9f5	128	128	suite01.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_208_038bf00a_nrm.htx	pbr_208_038bf00a_orm.htx	-
-45729f8ff137165f	1dcaa6b909997226	128	128	suite03.tex	concrete	0.88	0.00	0.00	0.74	pbr_209_45729f8f_nrm.htx	pbr_209_45729f8f_orm.htx	pbr_209_45729f8f_alb.htx
-2351273a03e4da64	e3b4fe41698c8637	128	128	suite04.tex	concrete	0.88	0.00	0.00	0.74	pbr_210_2351273a_nrm.htx	pbr_210_2351273a_orm.htx	pbr_210_2351273a_alb.htx
-a58877110b8c3eac	8ea518ab37a0f715	64	64	tdoor.tex	concrete	0.88	0.00	0.00	0.74	pbr_211_a5887711_nrm.htx	pbr_211_a5887711_orm.htx	pbr_211_a5887711_alb.htx
-91c9163ad0b1eb3a	2ce20acfcbc38a17	64	64	tnfrnt.tex	car_paint	0.58	0.00	0.04	0.00	pbr_212_91c9163a_nrm.htx	pbr_212_91c9163a_orm.htx	-
-c4e8438e25ed86a9	b0f3406de8d9e3f8	64	64	tnside.tex	car_paint	0.58	0.00	0.04	0.00	pbr_213_c4e8438e_nrm.htx	pbr_213_c4e8438e_orm.htx	-
-783194e2f3ac9ce9	5babbda2dc1c4f54	128	128	trailer2.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_214_783194e2_nrm.htx	pbr_214_783194e2_orm.htx	-
-65633ead8961f413	26134b4bc6e6294f	128	128	tralalp2.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_215_65633ead_nrm.htx	pbr_215_65633ead_orm.htx	-
-1a050acd29a7c4d5	ee0d2a7c1cbb9b86	128	128	trashcan.tex	concrete	0.88	0.00	0.00	0.74	pbr_216_1a050acd_nrm.htx	pbr_216_1a050acd_orm.htx	pbr_216_1a050acd_alb.htx
-c7384d66d9c3e6b1	29b7dc7b0668d1c6	128	128	tree2.tex	wood	0.88	0.00	0.00	0.76	pbr_217_c7384d66_nrm.htx	pbr_217_c7384d66_orm.htx	pbr_217_c7384d66_alb.htx
-5d9fc1b2c89ad9a2	979981acc907481c	128	128	tree4.tex	wood	0.88	0.00	0.00	0.76	pbr_218_5d9fc1b2_nrm.htx	pbr_218_5d9fc1b2_orm.htx	pbr_218_5d9fc1b2_alb.htx
-247876b896a341cd	eb626f4e7c7d1c85	128	128	trewalni.tex	wood	0.88	0.00	0.00	0.76	pbr_219_247876b8_nrm.htx	pbr_219_247876b8_orm.htx	pbr_219_247876b8_alb.htx
-bc55267c4d38965e	1d9b69b7c43e6dd2	128	128	trkwear.tex	dirt	0.93	0.00	0.00	0.60	pbr_220_bc55267c_nrm.htx	pbr_220_bc55267c_orm.htx	pbr_220_bc55267c_alb.htx
-8d0027bf5d814120	1f67c74702cf0841	128	128	trshbin2.tex	concrete	0.88	0.00	0.00	0.74	pbr_221_8d0027bf_nrm.htx	pbr_221_8d0027bf_orm.htx	pbr_221_8d0027bf_alb.htx
-29349d25828cf22c	08550590b13a6687	64	64	trusred.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_222_29349d25_nrm.htx	pbr_222_29349d25_orm.htx	-
-bea51f04c7d5fdf6	5a3f9448f9b9c572	128	128	tx-conc.tex	concrete	0.88	0.00	0.00	0.74	pbr_223_bea51f04_nrm.htx	pbr_223_bea51f04_orm.htx	pbr_223_bea51f04_alb.htx
-9eac61f47ed1d0c3	c8e97e37951e9856	128	128	tx-croad.tex	dirt	0.93	0.00	0.00	0.66	pbr_224_9eac61f4_nrm.htx	pbr_224_9eac61f4_orm.htx	pbr_224_9eac61f4_alb.htx
-333455b29c465415	2cb94c3a9e21a7a4	128	128	vh-1.tex	concrete	0.88	0.00	0.00	0.74	pbr_225_333455b2_nrm.htx	pbr_225_333455b2_orm.htx	pbr_225_333455b2_alb.htx
-78a5bd6364a3dcd8	10f3f5d8021915b3	64	64	vh-1low.tex	concrete	0.88	0.00	0.00	0.74	pbr_226_78a5bd63_nrm.htx	pbr_226_78a5bd63_orm.htx	pbr_226_78a5bd63_alb.htx
-9b00d020136daec2	e9c373469c070c0e	128	128	vh-2.tex	concrete	0.88	0.00	0.00	0.74	pbr_227_9b00d020_nrm.htx	pbr_227_9b00d020_orm.htx	pbr_227_9b00d020_alb.htx
-6b7b79dce96ccbd7	9fc3335cb1541471	64	64	vh-2low.tex	concrete	0.88	0.00	0.00	0.74	pbr_228_6b7b79dc_nrm.htx	pbr_228_6b7b79dc_orm.htx	pbr_228_6b7b79dc_alb.htx
-dd9187bde62688ee	4d9dfd25ed159525	128	128	vh-3.tex	concrete	0.88	0.00	0.00	0.74	pbr_229_dd9187bd_nrm.htx	pbr_229_dd9187bd_orm.htx	pbr_229_dd9187bd_alb.htx
-abd9d39036295f08	a683d74cdb8fb01a	64	64	vh-3low.tex	concrete	0.88	0.00	0.00	0.74	pbr_230_abd9d390_nrm.htx	pbr_230_abd9d390_orm.htx	pbr_230_abd9d390_alb.htx
-bfc9eccfb773f5ab	21eebb005610f6c7	128	128	vh-4.tex	concrete	0.88	0.00	0.00	0.74	pbr_231_bfc9eccf_nrm.htx	pbr_231_bfc9eccf_orm.htx	pbr_231_bfc9eccf_alb.htx
-b4babbcdcaa181f7	0a8c2e4e720abdb0	64	64	vh-4low.tex	concrete	0.88	0.00	0.00	0.74	pbr_232_b4babbcd_nrm.htx	pbr_232_b4babbcd_orm.htx	pbr_232_b4babbcd_alb.htx
-2498796a3025dfc1	25ad5a0f5c76302a	128	128	warhous1.tex	concrete	0.88	0.00	0.00	0.74	pbr_233_2498796a_nrm.htx	pbr_233_2498796a_orm.htx	pbr_233_2498796a_alb.htx
-575a6c13f07eca89	916fc48278d1f71e	128	128	warhous2.tex	concrete	0.88	0.00	0.00	0.74	pbr_234_575a6c13_nrm.htx	pbr_234_575a6c13_orm.htx	pbr_234_575a6c13_alb.htx
-aa70815f6c744749	89153975bb2495a6	128	128	warhous3.tex	concrete	0.88	0.00	0.00	0.74	pbr_235_aa70815f_nrm.htx	pbr_235_aa70815f_orm.htx	pbr_235_aa70815f_alb.htx
-afcfe786572b9783	1c47e8f16834e1f2	128	128	warhous4.tex	concrete	0.88	0.00	0.00	0.74	pbr_236_afcfe786_nrm.htx	pbr_236_afcfe786_orm.htx	pbr_236_afcfe786_alb.htx
-14fa5191480931f2	a413d078cb0df68f	128	128	warhous5.tex	concrete	0.88	0.00	0.00	0.74	pbr_237_14fa5191_nrm.htx	pbr_237_14fa5191_orm.htx	pbr_237_14fa5191_alb.htx
-7e15cc392b19772a	13050be024eab7f1	128	128	warhous6.tex	concrete	0.88	0.00	0.00	0.74	pbr_238_7e15cc39_nrm.htx	pbr_238_7e15cc39_orm.htx	pbr_238_7e15cc39_alb.htx
-eaa51ffeefdb4287	5c311807904ef43a	128	128	warhous7.tex	concrete	0.88	0.00	0.00	0.74	pbr_239_eaa51ffe_nrm.htx	pbr_239_eaa51ffe_orm.htx	pbr_239_eaa51ffe_alb.htx
-075a757ff381133c	d87b8615edcd5279	128	128	wattow.tex	concrete	0.88	0.00	0.00	0.74	pbr_240_075a757f_nrm.htx	pbr_240_075a757f_orm.htx	pbr_240_075a757f_alb.htx
-ef137800b9c8e4bc	be11d26ad43fcab1	128	128	wattow2.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_241_ef137800_nrm.htx	pbr_241_ef137800_orm.htx	-
-4056701e73da6338	f33d5963d8e0cd93	128	128	we-srd1.tex	asphalt	0.86	0.00	0.00	0.72	pbr_242_4056701e_nrm.htx	pbr_242_4056701e_orm.htx	pbr_242_4056701e_alb.htx
-d0931eb3e5b437ef	3f0b9be49fee220d	64	64	weld_alp.tex	concrete	0.88	0.00	0.00	0.00	pbr_243_d0931eb3_nrm.htx	pbr_243_d0931eb3_orm.htx	-
-3cc474e0d83f0696	08112b546ecee26d	64	64	wheelpla.tex	rubber	0.86	0.00	0.00	0.72	pbr_244_3cc474e0_nrm.htx	pbr_244_3cc474e0_orm.htx	pbr_244_3cc474e0_alb.htx
-b4d4e81e8d5bce56	f84217fc4a05e8aa	128	128	wheels.tex	concrete	0.88	0.00	0.00	0.74	pbr_245_b4d4e81e_nrm.htx	pbr_245_b4d4e81e_orm.htx	pbr_245_b4d4e81e_alb.htx
-017980f69cda7417	8a284a518448be10	128	128	woodgren.tex	wood	0.88	0.00	0.00	0.76	pbr_246_017980f6_nrm.htx	pbr_246_017980f6_orm.htx	pbr_246_017980f6_alb.htx
+# indexKey	paletteKey	w	h	tex_name	bible_class	rough	metal	coat	normal_str	nrm_file	orm_file	alb_file	uv_clamp
+d750bbea0d20f126	fd5d533b00f9f243	256	256	dash.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_000_d750bbea_nrm.htx	pbr_000_d750bbea_orm.htx	-	3
+b62ef600d074d874	c897b7035ed6c9a9	512	256	296.tm0	car_paint	0.58	0.00	0.04	0.00	pbr_001_b62ef600_nrm.htx	pbr_001_b62ef600_orm.htx	pbr_001_b62ef600_alb.htx	3
+1f71eda2fd64d086	8ce26cbfafcf80a6	256	128	296.tex	car_paint	0.58	0.00	0.04	0.00	pbr_002_1f71eda2_nrm.htx	pbr_002_1f71eda2_orm.htx	pbr_002_1f71eda2_alb.htx	3
+c51b9a6f15147f04	834694509d74efc8	256	128	13.tex	car_paint	0.58	0.00	0.04	0.00	pbr_003_c51b9a6f_nrm.htx	pbr_003_c51b9a6f_orm.htx	pbr_003_c51b9a6f_alb.htx	3
+57e3a87108122cc7	0df60ec1ffedca74	512	256	13.tm0	car_paint	0.58	0.00	0.04	0.00	pbr_004_57e3a871_nrm.htx	pbr_004_57e3a871_orm.htx	pbr_004_57e3a871_alb.htx	3
+6dc705cbe70a6b9a	ad3913488831bfe3	256	128	79a.tex	car_paint	0.58	0.00	0.04	0.00	pbr_005_6dc705cb_nrm.htx	pbr_005_6dc705cb_orm.htx	pbr_005_6dc705cb_alb.htx	3
+8145c19d8bac49d0	53a423301cd1c77b	512	256	79a.tm0	car_paint	0.58	0.00	0.04	0.00	pbr_006_8145c19d_nrm.htx	pbr_006_8145c19d_orm.htx	pbr_006_8145c19d_alb.htx	3
+530613d3722d4815	ed3ebbb2b2a5a34e	256	128	143.tex	car_paint	0.58	0.00	0.04	0.00	pbr_007_530613d3_nrm.htx	pbr_007_530613d3_orm.htx	pbr_007_530613d3_alb.htx	3
+7808b960584c18e9	01d4546473c98b9b	512	256	143.tm0	car_paint	0.58	0.00	0.04	0.00	pbr_008_7808b960_nrm.htx	pbr_008_7808b960_orm.htx	pbr_008_7808b960_alb.htx	3
+4ef16ec97fd3aa6b	b2ef5ea06dc37993	256	128	338.tex	car_paint	0.58	0.00	0.04	0.00	pbr_009_4ef16ec9_nrm.htx	pbr_009_4ef16ec9_orm.htx	pbr_009_4ef16ec9_alb.htx	3
+19df679634522392	5e3c349e46317faf	512	256	338.tm0	car_paint	0.58	0.00	0.04	0.00	pbr_010_19df6796_nrm.htx	pbr_010_19df6796_orm.htx	pbr_010_19df6796_alb.htx	3
+8f35beec62d48996	2a4f5451da0f9a53	256	128	234.tex	car_paint	0.58	0.00	0.04	0.00	pbr_011_8f35beec_nrm.htx	pbr_011_8f35beec_orm.htx	pbr_011_8f35beec_alb.htx	3
+41db6e56b1956959	98305c6d91f2be3f	512	256	234.tm0	car_paint	0.58	0.00	0.04	0.00	pbr_012_41db6e56_nrm.htx	pbr_012_41db6e56_orm.htx	pbr_012_41db6e56_alb.htx	3
+b584c400399d24b6	21dd4880d548e8b4	256	128	99.tex	car_paint	0.58	0.00	0.04	0.00	pbr_013_b584c400_nrm.htx	pbr_013_b584c400_orm.htx	pbr_013_b584c400_alb.htx	3
+6ac59aeb039d7077	4a33f5a42a1af20f	512	256	99.tm0	car_paint	0.58	0.00	0.04	0.00	pbr_014_6ac59aeb_nrm.htx	pbr_014_6ac59aeb_orm.htx	pbr_014_6ac59aeb_alb.htx	3
+7e57b075f79ff6eb	a6879094fe72794e	256	128	8.tex	car_paint	0.58	0.00	0.04	0.00	pbr_015_7e57b075_nrm.htx	pbr_015_7e57b075_orm.htx	pbr_015_7e57b075_alb.htx	3
+06aac516c8c6e5ed	a80e1fa3400b57c6	512	256	8.tm0	car_paint	0.58	0.00	0.04	0.00	pbr_016_06aac516_nrm.htx	pbr_016_06aac516_orm.htx	pbr_016_06aac516_alb.htx	3
+63eafd3934b112c7	3d778723433b9a42	256	128	41.tex	car_paint	0.58	0.00	0.04	0.00	pbr_017_63eafd39_nrm.htx	pbr_017_63eafd39_orm.htx	pbr_017_63eafd39_alb.htx	3
+0371e0a20130a0b2	874b7f8e09ef6857	512	256	41.tm0	car_paint	0.58	0.00	0.04	0.00	pbr_018_0371e0a2_nrm.htx	pbr_018_0371e0a2_orm.htx	pbr_018_0371e0a2_alb.htx	3
+995b998348d89f21	5f395863944827d6	256	128	232.tex	car_paint	0.58	0.00	0.04	0.00	pbr_019_995b9983_nrm.htx	pbr_019_995b9983_orm.htx	pbr_019_995b9983_alb.htx	3
+b0e5dcd3a37152bf	60bb2c1ef547eb2a	512	256	232.tm0	car_paint	0.58	0.00	0.04	0.00	pbr_020_b0e5dcd3_nrm.htx	pbr_020_b0e5dcd3_orm.htx	pbr_020_b0e5dcd3_alb.htx	3
+d1147126bdfbf2b9	64abc90593ab89f6	256	128	602.tex	car_paint	0.58	0.00	0.04	0.00	pbr_021_d1147126_nrm.htx	pbr_021_d1147126_orm.htx	pbr_021_d1147126_alb.htx	3
+4d3275a12dc5ef04	715aab418178e45b	512	256	602.tm0	car_paint	0.58	0.00	0.04	0.00	pbr_022_4d3275a1_nrm.htx	pbr_022_4d3275a1_orm.htx	pbr_022_4d3275a1_alb.htx	3
+b58630f94c980617	d729d5befdcb1eef	256	128	790.tex	car_paint	0.58	0.00	0.00	0.00	pbr_023_b58630f9_nrm.htx	pbr_023_b58630f9_orm.htx	pbr_023_b58630f9_alb.htx	3
+f3ab98101614ff8a	8e89bab67cb4c525	512	256	790.tm0	car_paint	0.58	0.00	0.00	0.00	pbr_024_f3ab9810_nrm.htx	pbr_024_f3ab9810_orm.htx	pbr_024_f3ab9810_alb.htx	3
+7aa654f290d95f81	a6563e3d519fd7ac	256	128	54a.tex	car_paint	0.58	0.00	0.00	0.00	pbr_025_7aa654f2_nrm.htx	pbr_025_7aa654f2_orm.htx	pbr_025_7aa654f2_alb.htx	3
+4e39068c7c87f047	c80183e867b8ba0c	512	256	54a.tm0	car_paint	0.58	0.00	0.00	0.00	pbr_026_4e39068c_nrm.htx	pbr_026_4e39068c_orm.htx	pbr_026_4e39068c_alb.htx	3
+cffac13c5165f729	575c71d627805bf9	256	128	60c.tex	car_paint	0.58	0.00	0.00	0.00	pbr_027_cffac13c_nrm.htx	pbr_027_cffac13c_orm.htx	pbr_027_cffac13c_alb.htx	3
+6fd6329408217967	9ff762f003228bcd	512	256	60c.tm0	car_paint	0.58	0.00	0.00	0.00	pbr_028_6fd63294_nrm.htx	pbr_028_6fd63294_orm.htx	pbr_028_6fd63294_alb.htx	3
+8d6f0b971417658e	d26ba445459bd740	256	128	540.tex	car_paint	0.58	0.00	0.00	0.00	pbr_029_8d6f0b97_nrm.htx	pbr_029_8d6f0b97_orm.htx	pbr_029_8d6f0b97_alb.htx	3
+d082b944e6aebf80	27de95e1fa95c0ee	512	256	540.tm0	car_paint	0.58	0.00	0.00	0.00	pbr_030_d082b944_nrm.htx	pbr_030_d082b944_orm.htx	pbr_030_d082b944_alb.htx	3
+b630220eb9ddaf75	8e3c2c8796ec0e14	128	128	all_intr.tex	metal_rust	0.84	0.00	0.00	0.00	pbr_031_b630220e_nrm.htx	pbr_031_b630220e_orm.htx	-	3
+edd228d5ecc207b6	6a2b94866e7f3e7a	128	128	c_detail.tex	metal_rust	0.84	0.00	0.00	0.00	pbr_032_edd228d5_nrm.htx	pbr_032_edd228d5_orm.htx	-	3
+ecba29d5ea122021	9b2817973c52fa3d	32	32	chassis.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_033_ecba29d5_nrm.htx	pbr_033_ecba29d5_orm.htx	-	3
+0f8801b09559fc7d	086bb7ea92c36091	64	64	engine.tex	metal_rust	0.84	0.00	0.00	0.00	pbr_034_0f8801b0_nrm.htx	pbr_034_0f8801b0_orm.htx	-	3
+e0ae4db855b92c9b	f055e6d93bafcbb1	128	128	steer1.tex	rubber	0.86	0.00	0.00	0.00	pbr_035_e0ae4db8_nrm.htx	pbr_035_e0ae4db8_orm.htx	-	3
+822f5914a1e9c5e7	ab84ef0f9341ac5a	128	128	drvr_hlm.tex	concrete	0.88	0.00	0.00	0.00	pbr_036_822f5914_nrm.htx	pbr_036_822f5914_orm.htx	-	3
+8a1a192936c7dd80	2b9a6afe3ef977e8	128	128	bintr.tex	metal_rust	0.84	0.00	0.00	0.00	pbr_037_8a1a1929_nrm.htx	pbr_037_8a1a1929_orm.htx	-	3
+8dd6077581a3abce	a2527fafb837e3fc	128	128	obswall.tex	concrete	0.88	0.00	0.00	0.74	pbr_038_8dd60775_nrm.htx	pbr_038_8dd60775_orm.htx	-	3
+fb07ec781abbd55d	f3816f288d2b87eb	128	128	bustire.tex	rubber	0.86	0.00	0.00	0.72	pbr_039_fb07ec78_nrm.htx	pbr_039_fb07ec78_orm.htx	pbr_039_fb07ec78_alb.htx	3
+3d87fbeb13665686	7735490013eb1936	64	64	comtire.tex	rubber	0.86	0.00	0.00	0.72	pbr_040_3d87fbeb_nrm.htx	pbr_040_3d87fbeb_orm.htx	pbr_040_3d87fbeb_alb.htx	3
+0cf01e4fe3725261	860e74c1a1bfa8b5	64	64	mustire.tex	rubber	0.86	0.00	0.00	0.72	pbr_041_0cf01e4f_nrm.htx	pbr_041_0cf01e4f_orm.htx	pbr_041_0cf01e4f_alb.htx	3
+4209ade14e009553	c6e8cbf62408fb22	64	64	tire.tex	rubber	0.86	0.00	0.00	0.72	pbr_042_4209ade1_nrm.htx	pbr_042_4209ade1_orm.htx	pbr_042_4209ade1_alb.htx	3
+efbe76ca00d8efe3	cd0b9668a8960cfa	64	64	tread.tex	rubber	0.86	0.00	0.00	0.72	pbr_043_efbe76ca_nrm.htx	pbr_043_efbe76ca_orm.htx	pbr_043_efbe76ca_alb.htx	3
+5da32143c3618432	b84c4e8923c79eb9	128	128	ti-1.tex	rubber	0.86	0.00	0.00	0.72	pbr_044_5da32143_nrm.htx	pbr_044_5da32143_orm.htx	pbr_044_5da32143_alb.htx	3
+5c3cab6fdff8bfcd	a75c302458c76499	128	128	treader.tex	rubber	0.86	0.00	0.00	0.72	pbr_045_5c3cab6f_nrm.htx	pbr_045_5c3cab6f_orm.htx	pbr_045_5c3cab6f_alb.htx	0
+d07ee9d0bdf63480	b143b8e7b18c9640	128	128	w_tire2.tex	rubber	0.86	0.00	0.00	0.72	pbr_046_d07ee9d0_nrm.htx	pbr_046_d07ee9d0_orm.htx	pbr_046_d07ee9d0_alb.htx	3
+131bfec4e704add2	5a7a65a2f4a52b4c	64	64	blurtire.tex	rubber	0.86	0.00	0.00	0.72	pbr_047_131bfec4_nrm.htx	pbr_047_131bfec4_orm.htx	pbr_047_131bfec4_alb.htx	3
+4044d9c8faafdf4d	8b36ec7afe2aed1e	128	128	blurtire.tm0	rubber	0.86	0.00	0.00	0.72	pbr_048_4044d9c8_nrm.htx	pbr_048_4044d9c8_orm.htx	pbr_048_4044d9c8_alb.htx	3
+80d216e236f6327c	0fe4f170df09dafa	128	128	comtire.tm0	rubber	0.86	0.00	0.00	0.72	pbr_049_80d216e2_nrm.htx	pbr_049_80d216e2_orm.htx	pbr_049_80d216e2_alb.htx	3
+06c45d2293bc6ec9	2fd188366e0946e5	128	128	mustire.tm0	rubber	0.86	0.00	0.00	0.72	pbr_050_06c45d22_nrm.htx	pbr_050_06c45d22_orm.htx	pbr_050_06c45d22_alb.htx	3
+0336ec23235b8563	521d64cd6d5e5533	128	128	tire.tm0	rubber	0.86	0.00	0.00	0.72	pbr_051_0336ec23_nrm.htx	pbr_051_0336ec23_orm.htx	pbr_051_0336ec23_alb.htx	3
+1a747fa074e3295d	1b0ef2ece3f09959	64	64	w_cone2.tex	concrete	0.88	0.00	0.00	0.74	pbr_052_1a747fa0_nrm.htx	pbr_052_1a747fa0_orm.htx	pbr_052_1a747fa0_alb.htx	0
+b334757400bccee5	7fad7adc295c5ceb	128	128	w_frmwrk.tex	concrete	0.88	0.00	0.00	0.74	pbr_053_b3347574_nrm.htx	pbr_053_b3347574_orm.htx	pbr_053_b3347574_alb.htx	0
+3570c03323963189	b3957c656171f0d1	128	128	w_haytx.tex	hay	0.93	0.00	0.00	0.82	pbr_054_3570c033_nrm.htx	pbr_054_3570c033_orm.htx	pbr_054_3570c033_alb.htx	3
+a9def39f6b4cc313	8ae98fa5bdc1e993	256	256	w_haytx.tm0	hay	0.93	0.00	0.00	0.82	pbr_055_a9def39f_nrm.htx	pbr_055_a9def39f_orm.htx	pbr_055_a9def39f_alb.htx	3
+8f86fe7539b4d824	99f6d183e2229b0d	128	128	bale01.tex	hay	0.93	0.00	0.00	0.82	pbr_056_8f86fe75_nrm.htx	pbr_056_8f86fe75_orm.htx	pbr_056_8f86fe75_alb.htx	3
+ce00da99e1e6e721	e2f8cae3dfe5bb13	256	256	bale01.tm0	hay	0.93	0.00	0.00	0.82	pbr_057_ce00da99_nrm.htx	pbr_057_ce00da99_orm.htx	-	3
+32e4e18cf737354e	3802f29460ca9a80	128	128	bale02.tex	hay	0.93	0.00	0.00	0.82	pbr_058_32e4e18c_nrm.htx	pbr_058_32e4e18c_orm.htx	-	3
+b926a8191fd5290d	7d13c07080e63fe5	128	128	ew_barrel.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_059_b926a819_nrm.htx	pbr_059_b926a819_orm.htx	-	0
+ed84fec4820969e7	14967204ffcd29c5	128	128	w_hay-ti.tex	hay	0.93	0.00	0.00	0.82	pbr_060_ed84fec4_nrm.htx	pbr_060_ed84fec4_orm.htx	pbr_060_ed84fec4_alb.htx	0
+2be961709cc492c8	c9139c6a7d177566	128	128	w_haywag.tex	hay	0.93	0.00	0.00	0.82	pbr_061_2be96170_nrm.htx	pbr_061_2be96170_orm.htx	pbr_061_2be96170_alb.htx	3
+53e20383c7b3df30	e1b93374b119ad10	256	256	w_haywag.tm0	hay	0.93	0.00	0.00	0.82	pbr_062_53e20383_nrm.htx	pbr_062_53e20383_orm.htx	pbr_062_53e20383_alb.htx	3
+51f0fdb1c73a7668	712c060e816181fb	64	64	5-cab4.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_063_51f0fdb1_nrm.htx	pbr_063_51f0fdb1_orm.htx	-	0
+4ffca6974afb90f9	a88e7f3cc40dab2f	64	64	b-tire.tex	rubber	0.86	0.00	0.00	0.72	pbr_064_4ffca697_nrm.htx	pbr_064_4ffca697_orm.htx	pbr_064_4ffca697_alb.htx	0
+796b944bec11920f	63d322d87bafa310	128	128	b-tire2.tex	rubber	0.86	0.00	0.00	0.72	pbr_065_796b944b_nrm.htx	pbr_065_796b944b_orm.htx	pbr_065_796b944b_alb.htx	3
+dec7fc282c84b307	d9527c43a60bd7ca	64	64	dd-wood5.tex	wood	0.88	0.00	0.00	0.00	pbr_066_dec7fc28_nrm.htx	pbr_066_dec7fc28_orm.htx	-	0
+77c175f807f266fd	8e4baafba7af1078	64	64	dd-wood6.tex	wood	0.88	0.00	0.00	0.00	pbr_067_77c175f8_nrm.htx	pbr_067_77c175f8_orm.htx	-	0
+ce68d0ce4ac1ed66	b665e3e133ceddef	128	128	dirt01.tex	dirt	0.93	0.00	0.00	0.66	pbr_068_ce68d0ce_nrm.htx	pbr_068_ce68d0ce_orm.htx	pbr_068_ce68d0ce_alb.htx	0
+704c40aa91243ae0	46a6de2628599c29	128	128	f-tire.tex	rubber	0.86	0.00	0.00	0.72	pbr_069_704c40aa_nrm.htx	pbr_069_704c40aa_orm.htx	pbr_069_704c40aa_alb.htx	3
+8f509cdf7181cfe2	e4cbdea484101256	128	128	fig-8.tex	dirt	0.93	0.00	0.00	0.00	pbr_070_8f509cdf_nrm.htx	pbr_070_8f509cdf_orm.htx	-	0
+ed246a251bd2ac4a	48e37924a192b15c	128	128	fig-82.tex	dirt	0.93	0.00	0.00	0.00	pbr_071_ed246a25_nrm.htx	pbr_071_ed246a25_orm.htx	-	3
+fdd2828fe1e59272	05a93f51cf48847e	128	128	fig-83.tex	dirt	0.93	0.00	0.00	0.00	pbr_072_fdd2828f_nrm.htx	pbr_072_fdd2828f_orm.htx	-	0
+ec220db9d29f90e0	3746f98bcbaf672f	128	128	grav-2.tex	dirt	0.93	0.00	0.00	0.60	pbr_073_ec220db9_nrm.htx	pbr_073_ec220db9_orm.htx	pbr_073_ec220db9_alb.htx	0
+d9ffafbae050b2b4	ec3fe08c6427fdba	128	128	hills.tex	dirt	0.93	0.00	0.00	0.00	pbr_074_d9ffafba_nrm.htx	pbr_074_d9ffafba_orm.htx	-	0
+ca5b3e13d1c29241	0c09b09059d8ff0d	64	64	lod-f.tex	wood	0.88	0.00	0.00	0.76	pbr_075_ca5b3e13_nrm.htx	pbr_075_ca5b3e13_orm.htx	-	3
+13ed269887eb3910	568ef50f020fd768	128	128	m-fence2.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_076_13ed2698_nrm.htx	pbr_076_13ed2698_orm.htx	-	0
+5153b6f181e9ef4a	19f5274a913a9310	128	128	m-grnd.tex	dirt	0.93	0.00	0.00	0.60	pbr_077_5153b6f1_nrm.htx	pbr_077_5153b6f1_orm.htx	pbr_077_5153b6f1_alb.htx	0
+7d009fd18c82ac1a	ddc33061365c2969	128	128	mound.tex	dirt	0.93	0.00	0.00	0.60	pbr_078_7d009fd1_nrm.htx	pbr_078_7d009fd1_orm.htx	pbr_078_7d009fd1_alb.htx	0
+ade920c710f6582c	0e9def1e8bef3070	64	64	p-wood.tex	wood	0.88	0.00	0.00	0.76	pbr_079_ade920c7_nrm.htx	pbr_079_ade920c7_orm.htx	pbr_079_ade920c7_alb.htx	0
+acde479953e58a6d	b68c20b334818a89	128	128	r-tire.tex	rubber	0.86	0.00	0.00	0.72	pbr_080_acde4799_nrm.htx	pbr_080_acde4799_orm.htx	pbr_080_acde4799_alb.htx	3
+b7d85ae8d251fa21	ccddeffea93233e4	128	128	ramp-in.tex	dirt	0.93	0.00	0.00	0.60	pbr_081_b7d85ae8_nrm.htx	pbr_081_b7d85ae8_orm.htx	pbr_081_b7d85ae8_alb.htx	0
+815fdd7a476c595f	99a9054ef4602cef	64	64	ramp3.tex	dirt	0.93	0.00	0.00	0.66	pbr_082_815fdd7a_nrm.htx	pbr_082_815fdd7a_orm.htx	pbr_082_815fdd7a_alb.htx	0
+8bae11277eb98f64	e23fe5a98db53015	128	128	rd-1.tex	dirt	0.93	0.00	0.00	0.00	pbr_083_8bae1127_nrm.htx	pbr_083_8bae1127_orm.htx	-	0
+cebbb1eb93a5766b	47c312303515e48c	128	128	rd-4.tex	dirt	0.93	0.00	0.00	0.00	pbr_084_cebbb1eb_nrm.htx	pbr_084_cebbb1eb_orm.htx	-	0
+5da4965b9cf072fb	ab5f7cfb99ffcd1d	128	128	rd-5.tex	dirt	0.93	0.00	0.00	0.00	pbr_085_5da4965b_nrm.htx	pbr_085_5da4965b_orm.htx	-	0
+d7bdb85cd2ebc2a8	d1645e5044fee179	128	128	red.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_086_d7bdb85c_nrm.htx	pbr_086_d7bdb85c_orm.htx	-	0
+4b8324f205305569	1344c31d18e2e580	128	128	sand-p3.tex	dirt	0.93	0.00	0.00	0.60	pbr_087_4b8324f2_nrm.htx	pbr_087_4b8324f2_orm.htx	pbr_087_4b8324f2_alb.htx	0
+b7a4b05205232025	176da1f691cbdc6f	128	128	side1.tex	dirt	0.93	0.00	0.00	0.00	pbr_088_b7a4b052_nrm.htx	pbr_088_b7a4b052_orm.htx	-	0
+e5ce7244b4a51f2c	744b36be6afa56f7	64	64	trunk3.tex	wood	0.88	0.00	0.00	0.76	pbr_089_e5ce7244_nrm.htx	pbr_089_e5ce7244_orm.htx	pbr_089_e5ce7244_alb.htx	0
+43de36e82e64716e	42a4562693bede9f	128	128	vh-1low.tex	car_paint	0.58	0.00	0.00	0.00	pbr_090_43de36e8_nrm.htx	pbr_090_43de36e8_orm.htx	pbr_090_43de36e8_alb.htx	3
+78583d23189aafc1	fe9656eef90ed03a	128	128	vh-2low.tex	car_paint	0.58	0.00	0.00	0.00	pbr_091_78583d23_nrm.htx	pbr_091_78583d23_orm.htx	pbr_091_78583d23_alb.htx	3
+c0cae31166a3b7fa	e1a6bb197a0ebbd3	128	128	4-trail.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_092_c0cae311_nrm.htx	pbr_092_c0cae311_orm.htx	-	3
+e8352efabcb02970	831a62eb10905319	128	128	dd-wood6.tex	wood	0.88	0.00	0.00	0.76	pbr_093_e8352efa_nrm.htx	pbr_093_e8352efa_orm.htx	pbr_093_e8352efa_alb.htx	0
+091d85802c8c21ab	841eee8943de1dcf	128	128	dirt01.tex	dirt	0.93	0.00	0.00	0.66	pbr_094_091d8580_nrm.htx	pbr_094_091d8580_orm.htx	pbr_094_091d8580_alb.htx	0
+395573173aebe4d6	6d99733f7577ef91	128	128	fig-8.tex	dirt	0.93	0.00	0.00	0.00	pbr_095_39557317_nrm.htx	pbr_095_39557317_orm.htx	-	0
+7bedfae27b0a01fb	1416d286489ebe7d	128	128	fig-82.tex	dirt	0.93	0.00	0.00	0.00	pbr_096_7bedfae2_nrm.htx	pbr_096_7bedfae2_orm.htx	-	0
+b5a056219a317127	176f08d9870c2606	128	128	grail2.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_097_b5a05621_nrm.htx	pbr_097_b5a05621_orm.htx	-	0
+32103ee3e5c41151	7d7b575857c89d1c	128	128	l-flag.tex	concrete	0.88	0.00	0.00	0.00	pbr_098_32103ee3_nrm.htx	pbr_098_32103ee3_orm.htx	-	0
+399e3e73f75755e6	cf6218707764f30b	128	128	mud3.tex	dirt	0.93	0.00	0.00	0.60	pbr_099_399e3e73_nrm.htx	pbr_099_399e3e73_orm.htx	pbr_099_399e3e73_alb.htx	0
+9323fc8f3e7761b8	9992f4d79ff2bf31	128	128	ramp3.tex	wood	0.88	0.00	0.00	0.76	pbr_100_9323fc8f_nrm.htx	pbr_100_9323fc8f_orm.htx	pbr_100_9323fc8f_alb.htx	0
+69a48ec04efe2fb3	6e739d5b35758474	128	128	rd-1.tex	dirt	0.93	0.00	0.00	0.00	pbr_101_69a48ec0_nrm.htx	pbr_101_69a48ec0_orm.htx	-	0
+876011865c2a0afe	26d7ba4a87a5e7c6	128	128	rd-4.tex	grass	0.91	0.00	0.00	0.00	pbr_102_87601186_nrm.htx	pbr_102_87601186_orm.htx	-	0
+a62c5d9ffa2141cb	8ccd79338ebf72ae	128	128	road2.tex	asphalt	0.86	0.00	0.00	0.72	pbr_103_a62c5d9f_nrm.htx	pbr_103_a62c5d9f_orm.htx	pbr_103_a62c5d9f_alb.htx	0
+320ec87443a91206	8ad9e28082181c47	128	128	side-3.tex	grass	0.91	0.00	0.00	0.72	pbr_104_320ec874_nrm.htx	pbr_104_320ec874_orm.htx	pbr_104_320ec874_alb.htx	0
+b3adc58c3c7c0d81	6e3a3ce04ec2b1e4	128	128	side.tex	grass	0.91	0.00	0.00	0.72	pbr_105_b3adc58c_nrm.htx	pbr_105_b3adc58c_orm.htx	pbr_105_b3adc58c_alb.htx	0
+5501072f3d93cde5	a7650ea2889befb8	128	128	ve-fncet.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_106_5501072f_nrm.htx	pbr_106_5501072f_orm.htx	-	3
+e44a3f0cbfcefa41	c3ce5a7ae1dfec68	128	128	wall3.tex	concrete	0.88	0.00	0.00	0.74	pbr_107_e44a3f0c_nrm.htx	pbr_107_e44a3f0c_orm.htx	pbr_107_e44a3f0c_alb.htx	0
+003ad71392e0fca8	8c88c39786c6b6ac	128	128	dd-wood5.tex	wood	0.88	0.00	0.00	0.76	pbr_108_003ad713_nrm.htx	pbr_108_003ad713_orm.htx	pbr_108_003ad713_alb.htx	0
+e59ffa19f15fa6aa	0b8579aa92cee5f1	128	128	dirt01.tex	dirt	0.93	0.00	0.00	0.60	pbr_109_e59ffa19_nrm.htx	pbr_109_e59ffa19_orm.htx	pbr_109_e59ffa19_alb.htx	0
+982d83942acaa711	931b132e48ca2840	128	128	fig-83.tex	dirt	0.93	0.00	0.00	0.00	pbr_110_982d8394_nrm.htx	pbr_110_982d8394_orm.htx	-	0
+431af89cdea2cf01	41e6f9d036ce37d5	128	128	grass2.tex	grass	0.91	0.00	0.00	0.00	pbr_111_431af89c_nrm.htx	pbr_111_431af89c_orm.htx	-	0
+892931404914e4a6	1eb4d0442793a745	64	64	m-roof1.tex	wood	0.88	0.00	0.00	0.00	pbr_112_89293140_nrm.htx	pbr_112_89293140_orm.htx	-	3
+3889071e315a753e	75f4dde8402ea1b7	128	128	m-wall1.tex	wood	0.88	0.00	0.00	0.76	pbr_113_3889071e_nrm.htx	pbr_113_3889071e_orm.htx	-	3
+e172105586f266dc	f399fc48d0d2d437	128	128	rd-side.tex	grass	0.91	0.00	0.00	0.00	pbr_114_e1721055_nrm.htx	pbr_114_e1721055_orm.htx	-	0
+bcf39767423be158	49d44f7014040b70	128	128	road-o.tex	dirt	0.93	0.00	0.00	0.00	pbr_115_bcf39767_nrm.htx	pbr_115_bcf39767_orm.htx	-	0
+7ad175fcb135a796	57e0b5a84c7fba59	128	128	4-trail.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_116_7ad175fc_nrm.htx	pbr_116_7ad175fc_orm.htx	-	3
+83ce5702ca244148	74e1c481b9ad8fc7	128	128	airstrem.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_117_83ce5702_nrm.htx	pbr_117_83ce5702_orm.htx	-	0
+1a71ae587cbd2c41	8a06d9529f603499	128	128	an-bld01.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_118_1a71ae58_nrm.htx	pbr_118_1a71ae58_orm.htx	-	0
+4de4eb1c408f9f73	ff7cca47ff6b3065	128	128	an-bth01.tex	concrete	0.88	0.00	0.00	0.74	pbr_119_4de4eb1c_nrm.htx	pbr_119_4de4eb1c_orm.htx	pbr_119_4de4eb1c_alb.htx	0
+7fca4cf92292d1ae	9fc4fe6f9d03986b	128	128	an-bth02.tex	concrete	0.88	0.00	0.00	0.74	pbr_120_7fca4cf9_nrm.htx	pbr_120_7fca4cf9_orm.htx	pbr_120_7fca4cf9_alb.htx	3
+23e9f1ca6b194799	2c901ad79582c9f0	128	128	an-bth03.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_121_23e9f1ca_nrm.htx	pbr_121_23e9f1ca_orm.htx	-	0
+d9601cb6a45c606f	0a9f1796eaba9a6e	128	128	an-fen02.tex	metal_rust	0.84	0.00	0.00	0.00	pbr_122_d9601cb6_nrm.htx	pbr_122_d9601cb6_orm.htx	-	0
+afa45a5540c926b6	dd54ddfc5a00242a	128	128	an-flt01.tex	concrete	0.88	0.00	0.00	0.74	pbr_123_afa45a55_nrm.htx	pbr_123_afa45a55_orm.htx	pbr_123_afa45a55_alb.htx	0
+02e94694c82f5f55	b86e7aee86213c38	128	128	an-gar.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_124_02e94694_nrm.htx	pbr_124_02e94694_orm.htx	-	3
+7866f3ecf6368b1c	d0400e5a61036412	128	128	an-grs02.tex	grass	0.91	0.00	0.00	0.00	pbr_125_7866f3ec_nrm.htx	pbr_125_7866f3ec_orm.htx	-	0
+f6d00953c2899665	e8c18d984a208a72	128	128	an-grs03.tex	grass	0.91	0.00	0.00	0.72	pbr_126_f6d00953_nrm.htx	pbr_126_f6d00953_orm.htx	-	3
+3261bdf03cc84f94	7414d892e2a05ceb	128	128	an-grs04.tex	grass	0.91	0.00	0.00	0.72	pbr_127_3261bdf0_nrm.htx	pbr_127_3261bdf0_orm.htx	pbr_127_3261bdf0_alb.htx	0
+51a016e93c966877	f8108ba610c7fddb	128	128	an-grs05.tex	grass	0.91	0.00	0.00	0.72	pbr_128_51a016e9_nrm.htx	pbr_128_51a016e9_orm.htx	pbr_128_51a016e9_alb.htx	0
+62d7526134b67989	76c370352570e412	128	128	an-grs06.tex	grass	0.91	0.00	0.00	0.00	pbr_129_62d75261_nrm.htx	pbr_129_62d75261_orm.htx	-	0
+e82df10a6dfc1451	75ab9aa8948d81b4	128	128	an-grs07.tex	grass	0.91	0.00	0.00	0.72	pbr_130_e82df10a_nrm.htx	pbr_130_e82df10a_orm.htx	pbr_130_e82df10a_alb.htx	0
+efefd9e5dbb9362f	a88b15dfc01c1df7	128	128	an-rail.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_131_efefd9e5_nrm.htx	pbr_131_efefd9e5_orm.htx	-	0
+77980f367ab75f7d	92ec8872acb6ce45	64	64	an-ral01.tex	metal_rust	0.84	0.00	0.00	0.00	pbr_132_77980f36_nrm.htx	pbr_132_77980f36_orm.htx	-	0
+8675eafd3751ba50	73c7f7caab213fe8	128	128	an-road1.tex	dirt	0.93	0.00	0.00	0.66	pbr_133_8675eafd_nrm.htx	pbr_133_8675eafd_orm.htx	pbr_133_8675eafd_alb.htx	0
+aa91116016db11c1	8c2fef0e7371d5e9	128	128	an-road2.tex	dirt	0.93	0.00	0.00	0.00	pbr_134_aa911160_nrm.htx	pbr_134_aa911160_orm.htx	-	0
+705b1b8f32bac15f	c6e7948629840a69	128	128	an-trd04.tex	wood	0.88	0.00	0.00	0.00	pbr_135_705b1b8f_nrm.htx	pbr_135_705b1b8f_orm.htx	-	3
+72d0d577cb40436f	c798e614c885311c	128	128	an-vh1.tex	car_paint	0.58	0.00	0.04	0.00	pbr_136_72d0d577_nrm.htx	pbr_136_72d0d577_orm.htx	pbr_136_72d0d577_alb.htx	3
+46ed015e4aac7c54	8cc740e773107cb1	128	128	an-wal01.tex	concrete	0.88	0.00	0.00	0.74	pbr_137_46ed015e_nrm.htx	pbr_137_46ed015e_orm.htx	pbr_137_46ed015e_alb.htx	0
+60840de0ca978788	7f7172b29e711368	128	128	an-wal02.tex	concrete	0.88	0.00	0.00	0.74	pbr_138_60840de0_nrm.htx	pbr_138_60840de0_orm.htx	pbr_138_60840de0_alb.htx	0
+9abdf24860906350	9433dfd659fb2ac1	128	128	an-wal05.tex	concrete	0.88	0.00	0.00	0.74	pbr_139_9abdf248_nrm.htx	pbr_139_9abdf248_orm.htx	pbr_139_9abdf248_alb.htx	0
+2f00e85d1018757d	f8462872467c98e2	128	128	an-wood1.tex	wood	0.88	0.00	0.00	0.76	pbr_140_2f00e85d_nrm.htx	pbr_140_2f00e85d_orm.htx	pbr_140_2f00e85d_alb.htx	0
+b56375379c9c560a	ab20f6e748533666	128	128	an-wood2.tex	wood	0.88	0.00	0.00	0.76	pbr_141_b5637537_nrm.htx	pbr_141_b5637537_orm.htx	pbr_141_b5637537_alb.htx	0
+4956afa0a3dc3159	66959a580baa4225	128	128	an-wood3.tex	wood	0.88	0.00	0.00	0.76	pbr_142_4956afa0_nrm.htx	pbr_142_4956afa0_orm.htx	pbr_142_4956afa0_alb.htx	0
+1a48b49614556260	7f280330f2d81a7b	128	128	at-wall1.tex	wood	0.88	0.00	0.00	0.76	pbr_143_1a48b496_nrm.htx	pbr_143_1a48b496_orm.htx	pbr_143_1a48b496_alb.htx	0
+f48cb0824504d73a	93ffc1b2120e432e	128	128	b1.tex	concrete	0.88	0.00	0.00	0.00	pbr_144_f48cb082_nrm.htx	pbr_144_f48cb082_orm.htx	-	3
+f76d4c9bb6e3c98a	22bb20f47c54166b	128	128	b2.tex	concrete	0.88	0.00	0.00	0.00	pbr_145_f76d4c9b_nrm.htx	pbr_145_f76d4c9b_orm.htx	-	3
+57bf86d7f5bca920	b88c418e3ad27423	128	128	b3.tex	concrete	0.88	0.00	0.00	0.00	pbr_146_57bf86d7_nrm.htx	pbr_146_57bf86d7_orm.htx	-	3
+fb36a4485a2da886	e6ff1a6c352b626a	128	128	b4.tex	concrete	0.88	0.00	0.00	0.00	pbr_147_fb36a448_nrm.htx	pbr_147_fb36a448_orm.htx	-	0
+7fb683d7c072af93	ed5ce1a268e59d2f	128	128	b7.tex	concrete	0.88	0.00	0.00	0.00	pbr_148_7fb683d7_nrm.htx	pbr_148_7fb683d7_orm.htx	-	0
+b628f0af97d69e80	e6e33404a06e11a8	128	128	b9.tex	concrete	0.88	0.00	0.00	0.00	pbr_149_b628f0af_nrm.htx	pbr_149_b628f0af_orm.htx	-	3
+0fa7c9f4dedea068	136afb03e8cb6a4e	128	128	bannerbg.tex	concrete	0.88	0.00	0.00	0.00	pbr_150_0fa7c9f4_nrm.htx	pbr_150_0fa7c9f4_orm.htx	-	0
+1805fb2cfe9f8432	0ab2da8f0817c2cf	128	128	bannrtmp.tex	concrete	0.88	0.00	0.00	0.00	pbr_151_1805fb2c_nrm.htx	pbr_151_1805fb2c_orm.htx	-	0
+0f7b468085993674	f09b63a829d53a2f	128	128	briknite.tex	concrete	0.88	0.00	0.00	0.74	pbr_152_0f7b4680_nrm.htx	pbr_152_0f7b4680_orm.htx	pbr_152_0f7b4680_alb.htx	0
+90879f4135be7e67	755dd3e31c1cb8a6	128	128	brush.tex	wood	0.88	0.00	0.00	0.00	pbr_153_90879f41_nrm.htx	pbr_153_90879f41_orm.htx	-	0
+417782458333551c	e83583b269b29a74	128	128	brush2.tex	wood	0.88	0.00	0.00	0.00	pbr_154_41778245_nrm.htx	pbr_154_41778245_orm.htx	-	0
+6227c8f06390f98b	96b466b5ffe77b67	128	128	chair1.tex	concrete	0.88	0.00	0.00	0.74	pbr_155_6227c8f0_nrm.htx	pbr_155_6227c8f0_orm.htx	-	3
+64990f19eda44b5f	c80ca29a23a9a178	128	128	cooler.tex	concrete	0.88	0.00	0.00	0.74	pbr_156_64990f19_nrm.htx	pbr_156_64990f19_orm.htx	pbr_156_64990f19_alb.htx	3
+7cd568b11e667808	42391f4a2d04883f	128	128	corkbor3.tex	concrete	0.88	0.00	0.00	0.00	pbr_157_7cd568b1_nrm.htx	pbr_157_7cd568b1_orm.htx	-	0
+d926e60ccddece67	8d4db7bc7d307d92	64	64	da-curt.tex	concrete	0.88	0.00	0.00	0.74	pbr_158_d926e60c_nrm.htx	pbr_158_d926e60c_orm.htx	pbr_158_d926e60c_alb.htx	0
+3e1199d9b48bd6b6	5c36d7759fb63273	128	128	dd-bill5.tex	concrete	0.88	0.00	0.00	0.00	pbr_159_3e1199d9_nrm.htx	pbr_159_3e1199d9_orm.htx	-	3
+7b0d920edc08b38d	f2e866cde1dbcec5	128	128	dd-bill8.tex	concrete	0.88	0.00	0.00	0.00	pbr_160_7b0d920e_nrm.htx	pbr_160_7b0d920e_orm.htx	-	3
+c6717c03a4a2be15	cb525aca241ea6cd	128	128	dd-fsnd.tex	concrete	0.88	0.00	0.00	0.00	pbr_161_c6717c03_nrm.htx	pbr_161_c6717c03_orm.htx	-	0
+b785195e3fc94506	96c3a0536eeeffe8	128	128	dd-path3.tex	dirt	0.93	0.00	0.00	0.60	pbr_162_b785195e_nrm.htx	pbr_162_b785195e_orm.htx	pbr_162_b785195e_alb.htx	0
+118cd21dbf7d5fe4	448a2971585c0ab8	128	128	dd-road9.tex	grass	0.91	0.00	0.00	0.00	pbr_163_118cd21d_nrm.htx	pbr_163_118cd21d_orm.htx	-	0
+95f561bc2bdfd876	00f9df477b077183	128	128	dd-wood5.tex	wood	0.88	0.00	0.00	0.76	pbr_164_95f561bc_nrm.htx	pbr_164_95f561bc_orm.htx	pbr_164_95f561bc_alb.htx	0
+5ba8ad0a5f03fdb4	177363e56070dd52	128	128	dwall.tex	concrete	0.88	0.00	0.00	0.74	pbr_165_5ba8ad0a_nrm.htx	pbr_165_5ba8ad0a_orm.htx	pbr_165_5ba8ad0a_alb.htx	3
+0b0b2ab2ad6677fc	db60ea7fa78d319f	64	64	elecalpa.tex	concrete	0.88	0.00	0.00	0.00	pbr_166_0b0b2ab2_nrm.htx	pbr_166_0b0b2ab2_orm.htx	-	3
+6fde94606a32bbc7	3de65c1775664124	128	128	elecboxs.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_167_6fde9460_nrm.htx	pbr_167_6fde9460_orm.htx	-	3
+bd9c0433e69a6f40	32cdf7e10ec281d6	128	128	electwir.tex	concrete	0.88	0.00	0.00	0.00	pbr_168_bd9c0433_nrm.htx	pbr_168_bd9c0433_orm.htx	-	3
+dd87c1d39386beaf	919db59600480d6e	128	128	fencech2.tex	metal_rust	0.84	0.00	0.00	0.00	pbr_169_dd87c1d3_nrm.htx	pbr_169_dd87c1d3_orm.htx	-	0
+bd7f2d7ae9e744c0	7782a79df9c5a28d	128	128	fencweed.tex	wood	0.88	0.00	0.00	0.00	pbr_170_bd7f2d7a_nrm.htx	pbr_170_bd7f2d7a_orm.htx	-	3
+e01ae59534c4cec9	7fcc603e1d72df71	128	128	fn2.tex	wood	0.88	0.00	0.00	0.00	pbr_171_e01ae595_nrm.htx	pbr_171_e01ae595_orm.htx	-	0
+0ae33d1bcad6f488	d5e4bacc60b5c253	64	64	fn3.tex	wood	0.88	0.00	0.00	0.76	pbr_172_0ae33d1b_nrm.htx	pbr_172_0ae33d1b_orm.htx	-	3
+cf3238f4283ac9cc	dbe3a06c04b28c66	128	128	fncalpa.tex	metal_rust	0.84	0.00	0.00	0.00	pbr_173_cf3238f4_nrm.htx	pbr_173_cf3238f4_orm.htx	-	0
+be85b14c3052b084	fee1686e6cf288dd	128	128	guardral.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_174_be85b14c_nrm.htx	pbr_174_be85b14c_orm.htx	-	0
+9a06dd06f149a877	58cd4400c1f44670	128	128	icebin.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_175_9a06dd06_nrm.htx	pbr_175_9a06dd06_orm.htx	-	3
+ee97688cb97602c1	496fbfc8b2ec4a98	128	128	ivyleeg.tex	concrete	0.88	0.00	0.00	0.74	pbr_176_ee97688c_nrm.htx	pbr_176_ee97688c_orm.htx	pbr_176_ee97688c_alb.htx	0
+d88b3036dafad234	d5ad9c95adb556eb	128	128	ko-drt1.tex	dirt	0.93	0.00	0.00	0.66	pbr_177_d88b3036_nrm.htx	pbr_177_d88b3036_orm.htx	pbr_177_d88b3036_alb.htx	0
+62ebf6dff8caa79d	89a17e9f7301f7d7	128	128	ko-drt2.tex	dirt	0.93	0.00	0.00	0.00	pbr_178_62ebf6df_nrm.htx	pbr_178_62ebf6df_orm.htx	-	0
+f7328bfd215066e4	3e4eadead1c58bd3	128	128	lpole1.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_179_f7328bfd_nrm.htx	pbr_179_f7328bfd_orm.htx	-	0
+b2d1ddb55084231d	073e5d8a17ed8192	128	128	ma-bsig.tex	concrete	0.88	0.00	0.00	0.00	pbr_180_b2d1ddb5_nrm.htx	pbr_180_b2d1ddb5_orm.htx	-	3
+762db431f039b480	2eee0b2ad9a5c946	128	128	ma-lite3.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_181_762db431_nrm.htx	pbr_181_762db431_orm.htx	-	3
+8434d5d70b4ff960	938e94c5e308ad43	128	128	ma-tree2.tex	wood	0.88	0.00	0.00	0.00	pbr_182_8434d5d7_nrm.htx	pbr_182_8434d5d7_orm.htx	-	3
+59288179e0ebb1ef	cd3764de62f8fc53	128	128	ph-gstdb.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_183_59288179_nrm.htx	pbr_183_59288179_orm.htx	-	0
+c458afb11c6000f5	9bfef36f35f86f08	128	128	ph-port.tex	concrete	0.88	0.00	0.00	0.74	pbr_184_c458afb1_nrm.htx	pbr_184_c458afb1_orm.htx	pbr_184_c458afb1_alb.htx	3
+647483d517ac5ef1	fb146cd3a91448d8	32	32	ph-spkr3.tex	metal_rust	0.84	0.00	0.00	0.00	pbr_185_647483d5_nrm.htx	pbr_185_647483d5_orm.htx	-	3
+74777825a077daf3	9b13abddece93644	128	128	pline2.tex	rubber	0.86	0.00	0.00	0.72	pbr_186_74777825_nrm.htx	pbr_186_74777825_orm.htx	pbr_186_74777825_alb.htx	3
+b6af2cb12e548e1b	b02943bcd7d1e0c0	128	128	polbarn2.tex	wood	0.88	0.00	0.00	0.76	pbr_187_b6af2cb1_nrm.htx	pbr_187_b6af2cb1_orm.htx	-	3
+f493719a35a3d34b	13e851b61344cc17	128	128	powr_pol.tex	wood	0.88	0.00	0.00	0.76	pbr_188_f493719a_nrm.htx	pbr_188_f493719a_orm.htx	pbr_188_f493719a_alb.htx	0
+958d2f3ca85916f7	0e441dfb0fcc2fbd	128	128	ptstrip.tex	concrete	0.88	0.00	0.00	0.00	pbr_189_958d2f3c_nrm.htx	pbr_189_958d2f3c_orm.htx	-	0
+9a0b4340137ab500	635dadb2de25e70d	128	128	ptstrip2.tex	concrete	0.88	0.00	0.00	0.00	pbr_190_9a0b4340_nrm.htx	pbr_190_9a0b4340_orm.htx	-	0
+80263073f41f9c16	d5bf393ea5fe49eb	32	32	r2.tex	concrete	0.88	0.00	0.00	0.00	pbr_191_80263073_nrm.htx	pbr_191_80263073_orm.htx	-	0
+ac3c5de0e09ff379	67d0011847d8709b	32	32	ramp3.tex	concrete	0.88	0.00	0.00	0.74	pbr_192_ac3c5de0_nrm.htx	pbr_192_ac3c5de0_orm.htx	pbr_192_ac3c5de0_alb.htx	0
+21bd66f3a4bd94c9	717919ff1f4ae603	64	64	ramp4.tex	concrete	0.88	0.00	0.00	0.74	pbr_193_21bd66f3_nrm.htx	pbr_193_21bd66f3_orm.htx	pbr_193_21bd66f3_alb.htx	0
+83370e2b454e5c98	ea4c806cde1f6478	64	64	ramp6.tex	concrete	0.88	0.00	0.00	0.74	pbr_194_83370e2b_nrm.htx	pbr_194_83370e2b_orm.htx	pbr_194_83370e2b_alb.htx	3
+e896b1d4dcdda53c	04f3df3714a93167	128	128	rampb1.tex	wood	0.88	0.00	0.00	0.76	pbr_195_e896b1d4_nrm.htx	pbr_195_e896b1d4_orm.htx	-	3
+cd1da05e2e692fb0	5aad148e55974afa	128	128	rampdrt1.tex	dirt	0.93	0.00	0.00	0.00	pbr_196_cd1da05e_nrm.htx	pbr_196_cd1da05e_orm.htx	-	0
+ebf9dec8dfaa94ad	b3aecbd68d4695f5	128	128	river.tex	concrete	0.88	0.00	0.00	0.00	pbr_197_ebf9dec8_nrm.htx	pbr_197_ebf9dec8_orm.htx	-	0
+a04e1072a0a8e886	6d9f2a305cc00877	128	128	road4.tex	asphalt	0.86	0.00	0.00	0.72	pbr_198_a04e1072_nrm.htx	pbr_198_a04e1072_orm.htx	pbr_198_a04e1072_alb.htx	0
+df59926896cfcfd7	3fea0c6926e279dd	128	128	road6mfr.tex	dirt	0.93	0.00	0.00	0.00	pbr_199_df599268_nrm.htx	pbr_199_df599268_orm.htx	-	0
+98635d46670c1db1	676ef154cfd15ff8	128	128	scoreoff.tex	concrete	0.88	0.00	0.00	0.00	pbr_200_98635d46_nrm.htx	pbr_200_98635d46_orm.htx	-	3
+21c456e5457c0ed5	e9d4aed27447f3a9	128	128	shed_1.tex	wood	0.88	0.00	0.00	0.76	pbr_201_21c456e5_nrm.htx	pbr_201_21c456e5_orm.htx	pbr_201_21c456e5_alb.htx	3
+f750445a2c05261c	22dec2463e1d2279	128	128	shed_1sd.tex	wood	0.88	0.00	0.00	0.76	pbr_202_f750445a_nrm.htx	pbr_202_f750445a_orm.htx	pbr_202_f750445a_alb.htx	3
+d32763b1c86e0239	bc6f0fd2a3af5600	128	128	sidwalk2.tex	concrete	0.88	0.00	0.00	0.74	pbr_203_d32763b1_nrm.htx	pbr_203_d32763b1_orm.htx	pbr_203_d32763b1_alb.htx	0
+fb97d90727084bdc	1af73e2171ff5f30	128	128	sign01.tex	concrete	0.88	0.00	0.00	0.00	pbr_204_fb97d907_nrm.htx	pbr_204_fb97d907_orm.htx	-	3
+401d59e5b6425d9c	9d57a5517fd1cc82	128	128	signwarn.tex	concrete	0.88	0.00	0.00	0.00	pbr_205_401d59e5_nrm.htx	pbr_205_401d59e5_orm.htx	-	3
+239562df02adbb0f	f02676169f34dc6c	128	128	sodavend.tex	concrete	0.88	0.00	0.00	0.00	pbr_206_239562df_nrm.htx	pbr_206_239562df_orm.htx	-	0
+a7f5ddd26fe27d97	c124cb91ec902a7a	64	64	stand6.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_207_a7f5ddd2_nrm.htx	pbr_207_a7f5ddd2_orm.htx	-	0
+038bf00a3954a417	c3fa8d737a55e9f5	128	128	suite01.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_208_038bf00a_nrm.htx	pbr_208_038bf00a_orm.htx	-	3
+45729f8ff137165f	1dcaa6b909997226	128	128	suite03.tex	concrete	0.88	0.00	0.00	0.74	pbr_209_45729f8f_nrm.htx	pbr_209_45729f8f_orm.htx	pbr_209_45729f8f_alb.htx	0
+2351273a03e4da64	e3b4fe41698c8637	128	128	suite04.tex	concrete	0.88	0.00	0.00	0.74	pbr_210_2351273a_nrm.htx	pbr_210_2351273a_orm.htx	pbr_210_2351273a_alb.htx	3
+a58877110b8c3eac	8ea518ab37a0f715	64	64	tdoor.tex	concrete	0.88	0.00	0.00	0.74	pbr_211_a5887711_nrm.htx	pbr_211_a5887711_orm.htx	pbr_211_a5887711_alb.htx	3
+91c9163ad0b1eb3a	2ce20acfcbc38a17	64	64	tnfrnt.tex	car_paint	0.58	0.00	0.04	0.00	pbr_212_91c9163a_nrm.htx	pbr_212_91c9163a_orm.htx	pbr_212_91c9163a_alb.htx	3
+c4e8438e25ed86a9	b0f3406de8d9e3f8	64	64	tnside.tex	car_paint	0.58	0.00	0.04	0.00	pbr_213_c4e8438e_nrm.htx	pbr_213_c4e8438e_orm.htx	pbr_213_c4e8438e_alb.htx	0
+783194e2f3ac9ce9	5babbda2dc1c4f54	128	128	trailer2.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_214_783194e2_nrm.htx	pbr_214_783194e2_orm.htx	-	0
+65633ead8961f413	26134b4bc6e6294f	128	128	tralalp2.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_215_65633ead_nrm.htx	pbr_215_65633ead_orm.htx	-	0
+1a050acd29a7c4d5	ee0d2a7c1cbb9b86	128	128	trashcan.tex	concrete	0.88	0.00	0.00	0.74	pbr_216_1a050acd_nrm.htx	pbr_216_1a050acd_orm.htx	pbr_216_1a050acd_alb.htx	3
+c7384d66d9c3e6b1	29b7dc7b0668d1c6	128	128	tree2.tex	wood	0.88	0.00	0.00	0.00	pbr_217_c7384d66_nrm.htx	pbr_217_c7384d66_orm.htx	-	3
+5d9fc1b2c89ad9a2	979981acc907481c	128	128	tree4.tex	wood	0.88	0.00	0.00	0.00	pbr_218_5d9fc1b2_nrm.htx	pbr_218_5d9fc1b2_orm.htx	-	3
+247876b896a341cd	eb626f4e7c7d1c85	128	128	trewalni.tex	wood	0.88	0.00	0.00	0.00	pbr_219_247876b8_nrm.htx	pbr_219_247876b8_orm.htx	-	0
+bc55267c4d38965e	1d9b69b7c43e6dd2	128	128	trkwear.tex	dirt	0.93	0.00	0.00	0.00	pbr_220_bc55267c_nrm.htx	pbr_220_bc55267c_orm.htx	-	0
+8d0027bf5d814120	1f67c74702cf0841	128	128	trshbin2.tex	concrete	0.88	0.00	0.00	0.74	pbr_221_8d0027bf_nrm.htx	pbr_221_8d0027bf_orm.htx	pbr_221_8d0027bf_alb.htx	3
+29349d25828cf22c	08550590b13a6687	64	64	trusred.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_222_29349d25_nrm.htx	pbr_222_29349d25_orm.htx	-	0
+bea51f04c7d5fdf6	5a3f9448f9b9c572	128	128	tx-conc.tex	concrete	0.88	0.00	0.00	0.74	pbr_223_bea51f04_nrm.htx	pbr_223_bea51f04_orm.htx	pbr_223_bea51f04_alb.htx	0
+9eac61f47ed1d0c3	c8e97e37951e9856	128	128	tx-croad.tex	dirt	0.93	0.00	0.00	0.66	pbr_224_9eac61f4_nrm.htx	pbr_224_9eac61f4_orm.htx	pbr_224_9eac61f4_alb.htx	0
+333455b29c465415	2cb94c3a9e21a7a4	128	128	vh-1.tex	concrete	0.88	0.00	0.00	0.74	pbr_225_333455b2_nrm.htx	pbr_225_333455b2_orm.htx	pbr_225_333455b2_alb.htx	3
+78a5bd6364a3dcd8	10f3f5d8021915b3	64	64	vh-1low.tex	concrete	0.88	0.00	0.00	0.74	pbr_226_78a5bd63_nrm.htx	pbr_226_78a5bd63_orm.htx	pbr_226_78a5bd63_alb.htx	3
+9b00d020136daec2	e9c373469c070c0e	128	128	vh-2.tex	concrete	0.88	0.00	0.00	0.74	pbr_227_9b00d020_nrm.htx	pbr_227_9b00d020_orm.htx	pbr_227_9b00d020_alb.htx	3
+6b7b79dce96ccbd7	9fc3335cb1541471	64	64	vh-2low.tex	concrete	0.88	0.00	0.00	0.74	pbr_228_6b7b79dc_nrm.htx	pbr_228_6b7b79dc_orm.htx	pbr_228_6b7b79dc_alb.htx	0
+dd9187bde62688ee	4d9dfd25ed159525	128	128	vh-3.tex	concrete	0.88	0.00	0.00	0.74	pbr_229_dd9187bd_nrm.htx	pbr_229_dd9187bd_orm.htx	pbr_229_dd9187bd_alb.htx	3
+abd9d39036295f08	a683d74cdb8fb01a	64	64	vh-3low.tex	concrete	0.88	0.00	0.00	0.74	pbr_230_abd9d390_nrm.htx	pbr_230_abd9d390_orm.htx	pbr_230_abd9d390_alb.htx	3
+bfc9eccfb773f5ab	21eebb005610f6c7	128	128	vh-4.tex	concrete	0.88	0.00	0.00	0.74	pbr_231_bfc9eccf_nrm.htx	pbr_231_bfc9eccf_orm.htx	pbr_231_bfc9eccf_alb.htx	3
+b4babbcdcaa181f7	0a8c2e4e720abdb0	64	64	vh-4low.tex	concrete	0.88	0.00	0.00	0.74	pbr_232_b4babbcd_nrm.htx	pbr_232_b4babbcd_orm.htx	pbr_232_b4babbcd_alb.htx	3
+2498796a3025dfc1	25ad5a0f5c76302a	128	128	warhous1.tex	concrete	0.88	0.00	0.00	0.74	pbr_233_2498796a_nrm.htx	pbr_233_2498796a_orm.htx	pbr_233_2498796a_alb.htx	0
+575a6c13f07eca89	916fc48278d1f71e	128	128	warhous2.tex	concrete	0.88	0.00	0.00	0.74	pbr_234_575a6c13_nrm.htx	pbr_234_575a6c13_orm.htx	pbr_234_575a6c13_alb.htx	0
+aa70815f6c744749	89153975bb2495a6	128	128	warhous3.tex	concrete	0.88	0.00	0.00	0.74	pbr_235_aa70815f_nrm.htx	pbr_235_aa70815f_orm.htx	pbr_235_aa70815f_alb.htx	0
+afcfe786572b9783	1c47e8f16834e1f2	128	128	warhous4.tex	concrete	0.88	0.00	0.00	0.74	pbr_236_afcfe786_nrm.htx	pbr_236_afcfe786_orm.htx	pbr_236_afcfe786_alb.htx	3
+14fa5191480931f2	a413d078cb0df68f	128	128	warhous5.tex	concrete	0.88	0.00	0.00	0.74	pbr_237_14fa5191_nrm.htx	pbr_237_14fa5191_orm.htx	pbr_237_14fa5191_alb.htx	0
+7e15cc392b19772a	13050be024eab7f1	128	128	warhous6.tex	concrete	0.88	0.00	0.00	0.74	pbr_238_7e15cc39_nrm.htx	pbr_238_7e15cc39_orm.htx	pbr_238_7e15cc39_alb.htx	0
+eaa51ffeefdb4287	5c311807904ef43a	128	128	warhous7.tex	concrete	0.88	0.00	0.00	0.74	pbr_239_eaa51ffe_nrm.htx	pbr_239_eaa51ffe_orm.htx	pbr_239_eaa51ffe_alb.htx	3
+075a757ff381133c	d87b8615edcd5279	128	128	wattow.tex	concrete	0.88	0.00	0.00	0.74	pbr_240_075a757f_nrm.htx	pbr_240_075a757f_orm.htx	pbr_240_075a757f_alb.htx	0
+ef137800b9c8e4bc	be11d26ad43fcab1	128	128	wattow2.tex	metal_rust	0.84	0.00	0.00	0.65	pbr_241_ef137800_nrm.htx	pbr_241_ef137800_orm.htx	-	3
+4056701e73da6338	f33d5963d8e0cd93	128	128	we-srd1.tex	asphalt	0.86	0.00	0.00	0.72	pbr_242_4056701e_nrm.htx	pbr_242_4056701e_orm.htx	pbr_242_4056701e_alb.htx	0
+d0931eb3e5b437ef	3f0b9be49fee220d	64	64	weld_alp.tex	concrete	0.88	0.00	0.00	0.00	pbr_243_d0931eb3_nrm.htx	pbr_243_d0931eb3_orm.htx	-	3
+3cc474e0d83f0696	08112b546ecee26d	64	64	wheelpla.tex	rubber	0.86	0.00	0.00	0.72	pbr_244_3cc474e0_nrm.htx	pbr_244_3cc474e0_orm.htx	pbr_244_3cc474e0_alb.htx	3
+b4d4e81e8d5bce56	f84217fc4a05e8aa	128	128	wheels.tex	concrete	0.88	0.00	0.00	0.74	pbr_245_b4d4e81e_nrm.htx	pbr_245_b4d4e81e_orm.htx	pbr_245_b4d4e81e_alb.htx	0
+017980f69cda7417	8a284a518448be10	128	128	woodgren.tex	wood	0.88	0.00	0.00	0.76	pbr_246_017980f6_nrm.htx	pbr_246_017980f6_orm.htx	pbr_246_017980f6_alb.htx	0

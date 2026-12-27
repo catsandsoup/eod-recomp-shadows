@@ -88,6 +88,8 @@ struct ShadowLabStats {
 };
 void shadow_debug_set(int mode);
 int shadow_debug_get();
+void shadow_classic_sky_set(bool classic);
+bool shadow_classic_sky_get();
 void shadow_sun_set(bool enabled, const float dir[3]);
 ShadowLabStats shadow_lab_stats();
 // Prepare native pipelines after GS device creation and before the guest starts.

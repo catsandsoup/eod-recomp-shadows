@@ -154,6 +154,16 @@ def download_polyhaven(asset_id: str, slot_dir: Path, res: str = "2k"):
         Image.open(raw_p).convert("RGB").save(slot_dir / "normal_gl.png")
         meta["maps"]["normal_gl"] = str(slot_dir / "normal_gl.png")
 
+    def save_gray8(raw_p: Path, dst_p: Path):
+        im = Image.open(raw_p)
+        if im.mode.startswith("I"):
+            lo, hi = im.getextrema()
+            scale = 255.0 / max(1, hi - lo)
+            im = im.point(lambda x: (x - lo) * scale).convert("L")
+        else:
+            im = im.convert("L")
+        im.save(dst_p)
+
     # Pre-packed ARM (R=AO, G=Roughness, B=Metallic) — split cleanly into ao/roughness/metallic PNGs!
     k, fmt, url = pick_url(["arm"])
     if url:
@@ -173,8 +183,16 @@ def download_polyhaven(asset_id: str, slot_dir: Path, res: str = "2k"):
             if url:
                 raw_p = slot_dir / f"raw_{map_name}.{fmt}"
                 curl_download(url, raw_p)
-                Image.open(raw_p).convert("L").save(slot_dir / f"{map_name}.png")
+                save_gray8(raw_p, slot_dir / f"{map_name}.png")
                 meta["maps"][map_name] = str(slot_dir / f"{map_name}.png")
+
+    # Displacement / Height map (for true POM — normalize 16-bit PNGs cleanly to [0..255]!)
+    k, fmt, url = pick_url(["Displacement", "disp", "Height"])
+    if url:
+        raw_p = slot_dir / f"raw_displacement.{fmt}"
+        curl_download(url, raw_p)
+        save_gray8(raw_p, slot_dir / "displacement.png")
+        meta["maps"]["displacement"] = str(slot_dir / "displacement.png")
 
     (slot_dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     print(f"  [PH downloaded] {asset_id} -> {slot_dir} ({list(meta['maps'].keys())})", flush=True)
@@ -217,6 +235,8 @@ def download_ambientcg(asset_id: str, slot_dir: Path, res: str = "2K"):
                 target, mode = "ao.png", "L"
             elif "_metalness." in low:
                 target, mode = "metallic.png", "L"
+            elif "_displacement." in low:
+                target, mode = "displacement.png", "L"
             if target:
                 tmp_ext = Path(member).suffix
                 raw_p = slot_dir / f"raw_{target[:-4]}{tmp_ext}"
@@ -225,12 +245,36 @@ def download_ambientcg(asset_id: str, slot_dir: Path, res: str = "2K"):
                 Image.open(raw_p).convert(mode).save(slot_dir / target)
                 meta["maps"][target[:-4]] = str(slot_dir / target)
     zpath.unlink(missing_ok=True)
+    # Displacement / Height map (for true POM!)
+    k, fmt, url = pick_url(["Displacement", "disp", "Height"])
+    if url:
+        raw_p = slot_dir / f"raw_displacement.{fmt}"
+        curl_download(url, raw_p)
+        Image.open(raw_p).convert("L").save(slot_dir / "displacement.png")
+        meta["maps"]["displacement"] = str(slot_dir / "displacement.png")
+
     (slot_dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     print(f"  [ACG downloaded] {asset_id} ({dl['attribute']}) -> {slot_dir} ({list(meta['maps'].keys())})", flush=True)
 
 
+def download_polyhaven_hdri(asset_id: str, out_dir: Path, res: str = "4k"):
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dest = out_dir / f"{asset_id}_{res}.hdr"
+    if dest.exists() and dest.stat().st_size > 100000:
+        print(f"  [HDRI cached] {dest.name} ({dest.stat().st_size / 1e6:.1f} MB)", flush=True)
+        return dest
+    files = curl_json(POLYHAVEN_FILES_URL.format(asset_id=asset_id))
+    hdri = files.get("hdri", {})
+    url = hdri.get(res, {}).get("hdr", {}).get("url")
+    if not url:
+        raise RuntimeError(f"No {res} .hdr download found for Poly Haven HDRI {asset_id}")
+    curl_download(url, dest, timeout=240)
+    print(f"  [HDRI downloaded] {dest.name} ({dest.stat().st_size / 1e6:.1f} MB)", flush=True)
+    return dest
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Fetch CC0 PBR scans from Poly Haven & ambientCG via curl")
+    ap = argparse.ArgumentParser(description="Fetch CC0 PBR scans & HDRIs from Poly Haven & ambientCG via curl")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p_s = sub.add_parser("search", help="Query APIs and save preview thumbnails")
     p_s.add_argument("--out", type=Path, default=DEFAULT_OUT)
@@ -239,6 +283,11 @@ def main():
     p_d.add_argument("--out", type=Path, default=DEFAULT_OUT)
     p_d.add_argument("--spec", action="append", required=True,
                      help="slot=provider:asset_id (e.g. dirt=polyhaven:brown_mud_leaves_01 or painted_metal=ambientcg:PaintedMetal004)")
+
+    p_h = sub.add_parser("download-hdri", help="Download locked 4K CC0 Poly Haven HDRIs")
+    p_h.add_argument("--out", type=Path, default=ROOT / "assets" / "hdri_cc0")
+    p_h.add_argument("--res", default="4k")
+    p_h.add_argument("--id", dest="ids", action="append", required=True, help="Poly Haven HDRI asset ID")
     args = ap.parse_args()
 
     if args.cmd == "search":
@@ -254,6 +303,9 @@ def main():
                 download_ambientcg(aid, slot_dir)
             else:
                 raise ValueError(f"Unknown provider: {provider}")
+    elif args.cmd == "download-hdri":
+        for aid in args.ids:
+            download_polyhaven_hdri(aid, args.out, res=args.res)
 
 
 if __name__ == "__main__":

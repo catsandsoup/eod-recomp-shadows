@@ -240,6 +240,7 @@ struct Texture {
     std::unique_ptr<plume::RenderBuffer> staging;  // until the upload is recorded
     std::unique_ptr<plume::RenderDescriptorSet> sets[16];  // per sampler (8..15: the Modern look, stage R6)
     uint32_t w = 0, h = 0, levels = 1;
+    uint32_t texel_bytes = 4; // 4 = R8G8B8A8_UNORM, 8 = R16G16B16A16_FLOAT (HDRI .hibl packs)
     // Levels the guest texture itself has (its TEX1 MXL + 1): the GS sampler (MXL) reads only these.
     // Game textures carry a full box-filtered chain past them for the hardware trilinear sampler.
     uint32_t guest_levels = 1;
@@ -406,6 +407,7 @@ struct SunMaps {
     std::unique_ptr<plume::RenderTexture> scene_color, scene_depth, shadow_mask, ao_mask, gi_mask, albedo_copy, gbuf_normal, gbuf_mat, gbuf_depth;
     std::unique_ptr<plume::RenderTexture> hdr_color, hdr_hazed, bloom_mip[kBloomMips];
     std::unique_ptr<plume::RenderBuffer> night_ubo;
+    std::unique_ptr<plume::RenderSampler> hdri_sampler, micro_sampler;
     std::unique_ptr<plume::RenderDescriptorSet> receiver_set, composite_set, hdr_haze_set, hdr_tonemap_set;
     std::unique_ptr<plume::RenderDescriptorSet> bloom_down_set[kBloomMips], bloom_up_set[kBloomMips - 1];
     std::unique_ptr<plume::RenderFramebuffer> scene_framebuffer, mask_fb, gbuf_fb, hdr_fb, hdr_fx_fb, hdr_hazed_fb, bloom_fb[kBloomMips];
@@ -1288,6 +1290,7 @@ struct PbrPackEntry {
     std::string bible_class;
     uint32_t packed_orm = 0;
     float normal_str = 0.0f;
+    uint8_t uv_clamp = 0u; // 0 = tiling WRAP/WRAP, 3 = atlas/strip CLAMP/CLAMP (Phase 0.1!)
     std::string nrm_path, orm_path, alb_path;
     bool gpu_attempted = false;
     std::unique_ptr<Texture> nrm_tex, orm_tex, alb_tex;
@@ -1420,6 +1423,7 @@ void load_pbr_pack() {
         if (cols[10] != "-") pe.nrm_path = host_path_utf8(base_dir / host_path(cols[10]));
         if (cols[11] != "-") pe.orm_path = host_path_utf8(base_dir / host_path(cols[11]));
         if (cols[12] != "-") pe.alb_path = host_path_utf8(base_dir / host_path(cols[12]));
+        if (cols.size() >= 14) pe.uv_clamp = uint8_t(std::atoi(cols[13].c_str()) & 3);
         const int32_t idx = int32_t(g_pbr_pack.size());
         g_pbr_pack.push_back(std::move(pe));
         if (g_pbr_pack[size_t(idx)].ik != 0ull) g_pbr_by_ik[g_pbr_pack[size_t(idx)].ik].push_back(idx);
@@ -1841,25 +1845,31 @@ uint32_t box_texel(const uint8_t *above, uint32_t row, uint32_t aw, uint32_t ah,
     return out;
 }
 
-uint8_t *prepare_upload(Texture &t, uint32_t w, uint32_t h, uint32_t mip_count) {
+uint8_t *prepare_upload_fmt(Texture &t, uint32_t w, uint32_t h, uint32_t mip_count,
+                            plume::RenderFormat fmt, uint32_t bpp) {
     const uint32_t max_side = g_r.dev->physicalDeviceProperties.limits.maxImageDimension2D;
     if (w > max_side || h > max_side || mip_count > std::size(t.offset)) return nullptr;
     t.w = w;
     t.h = h;
     t.levels = mip_count;
     t.guest_levels = mip_count;
+    t.texel_bytes = bpp;
     t.bytes = 0;
     for (uint32_t l = 0; l < t.levels; l++) {
         const uint32_t lw = std::max(1u, w >> l), lh = std::max(1u, h >> l);
         t.offset[l] = t.bytes;
-        t.bytes += (uint64_t)((lw * 4 + 255) & ~255u) * lh;
-        t.bytes = (t.bytes + 511) & ~511ull;
+        t.bytes += (uint64_t)((lw * bpp + 255u) & ~255u) * lh;
+        t.bytes = (t.bytes + 511ull) & ~511ull;
     }
-    t.tex = g_r.dev->createTexture(plume::RenderTextureDesc::Texture2D(w, h, mip_count, plume::RenderFormat::R8G8B8A8_UNORM));
+    t.tex = g_r.dev->createTexture(plume::RenderTextureDesc::Texture2D(w, h, mip_count, fmt));
     if (!t.tex || !static_cast<plume::VulkanTexture *>(t.tex.get())->imageView) return nullptr;
     t.staging = g_r.dev->createBuffer(plume::RenderBufferDesc::UploadBuffer(t.bytes));
     if (!t.staging || !static_cast<plume::VulkanBuffer *>(t.staging.get())->vk) return nullptr;
     return static_cast<uint8_t *>(t.staging->map());
+}
+
+uint8_t *prepare_upload(Texture &t, uint32_t w, uint32_t h, uint32_t mip_count) {
+    return prepare_upload_fmt(t, w, h, mip_count, plume::RenderFormat::R8G8B8A8_UNORM, 4u);
 }
 
 // HTX masks use the same validated full mip chain as host colour replacements. Their
@@ -2613,10 +2623,12 @@ void record_uploads(plume::RenderCommandList *cl) {
                                                                                     p.w, p.h, 1, ((p.w * 4 + 255) & ~255u) / 4, p.offset),
                                   p.x, p.y);
         if (t->parts.empty()) for (uint32_t l = 0; l < t->levels; l++) {
-            const uint32_t lw = std::max(1u, t->w >> l), lh = std::max(1u, t->h >> l), row = (lw * 4 + 255) & ~255u;
+            const uint32_t bpp = (t->texel_bytes == 8u) ? 8u : 4u;
+            const auto rfmt = (bpp == 8u) ? plume::RenderFormat::R16G16B16A16_FLOAT : plume::RenderFormat::R8G8B8A8_UNORM;
+            const uint32_t lw = std::max(1u, t->w >> l), lh = std::max(1u, t->h >> l), row = (lw * bpp + 255u) & ~255u;
             cl->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(t->tex.get(), l),
-                                  plume::RenderTextureCopyLocation::PlacedFootprint(t->staging.get(), plume::RenderFormat::R8G8B8A8_UNORM,
-                                                                                    lw, lh, 1, row / 4, t->offset[l]));
+                                  plume::RenderTextureCopyLocation::PlacedFootprint(t->staging.get(), rfmt,
+                                                                                    lw, lh, 1, row / bpp, t->offset[l]));
         }
         cl->barriers(plume::RenderBarrierStage::GRAPHICS,
                      plume::RenderTextureBarrier(t->tex.get(), plume::RenderTextureLayout::SHADER_READ));
@@ -3086,8 +3098,127 @@ struct GiShadowConstants {
     float sky_vis_meta[4];
     NightTowerGpu towers[4];
     DynLightGpu dyn_lights[8];
+    float hdri_meta[4];
+    float hdri_hor[4];
+    float hdri_sh9[9][4];
 };
-static_assert(sizeof(GiShadowConstants) == 832, "GI+shadow UBO layout");
+static_assert(sizeof(GiShadowConstants) == 1008, "GI+shadow+HDRI UBO layout");
+
+// Phase 1: Resident Per-Track Prefiltered FP16 HDRI IBL + 4K Sky Dome (.hibl) loader
+struct HiblFileHeader {
+    char magic[4];
+    uint32_t version;
+    float sun_azimuth;
+    float sun_elevation;
+    uint32_t flags;
+    float horizon_tint[4];
+    float sh9[9][4];
+    uint32_t sky_w, sky_h;
+    uint32_t spec_w, spec_h, spec_mips, reserved;
+};
+
+struct HdriPackGpu {
+    bool valid = false;
+    bool attempted = false;
+    float sun_azimuth = 0.0f;
+    float sun_elevation = 0.6f;
+    uint32_t flags = 0;
+    uint32_t spec_mips = 1;
+    float horizon_tint[4] = {};
+    float sh9[9][4] = {};
+    std::unique_ptr<Texture> sky_tex;
+    std::unique_ptr<Texture> spec_tex;
+};
+
+std::unordered_map<std::string, HdriPackGpu> g_hdri_packs;
+std::string g_hdri_bound_preset;
+std::atomic<bool> g_classic_sky{false};
+
+std::string hdri_preset_for_track(std::string_view track_name, bool is_day) {
+    if (!track_name.empty()) {
+        std::string s(track_name);
+        for (char &ch : s) if (ch >= 'a' && ch <= 'z') ch = char(ch - 'a' + 'A');
+        if (s.find("SPRING") != std::string::npos) return "spring1_day";
+        if (s.find("MANKATO") != std::string::npos) return "mankato_day";
+        if (s.find("DENNISON") != std::string::npos) return "dennison_day";
+        if (s.find("DUNDAS") != std::string::npos) return "dundas_day";
+        if (s.find("EAGAN") != std::string::npos) return "eagan_day";
+        if (s.find("HASTINGS") != std::string::npos) return "hastings_night";
+        if (s.find("KENYON") != std::string::npos) return "kenyon_night";
+        if (s.find("ANOKA") != std::string::npos || s.find("GILROY") != std::string::npos) return "anoka_night";
+        if (s.find("BAXTER") != std::string::npos || s.find("BEMIDJI") != std::string::npos) return "baxter_night";
+        if (s.find("AFTON") != std::string::npos || s.find("WOODLY") != std::string::npos ||
+            s.find("HOMEBASE") != std::string::npos || s.find("WELCH") != std::string::npos) return "afton_day";
+    }
+    return is_day ? "afton_day" : "anoka_night";
+}
+
+HdriPackGpu *ensure_hdri_pack(const std::string &preset) {
+    auto &entry = g_hdri_packs[preset];
+    if (entry.attempted) return entry.valid ? &entry : nullptr;
+    entry.attempted = true;
+    std::vector<std::filesystem::path> cands = {
+        std::filesystem::path("assets/hdri_pack") / (preset + ".hibl"),
+        std::filesystem::path("../assets/hdri_pack") / (preset + ".hibl"),
+    };
+    std::filesystem::path found;
+    for (const auto &c : cands) {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(c, ec)) { found = c; break; }
+    }
+    if (found.empty()) return nullptr;
+    const std::string p_utf8 = host_path_utf8(found);
+    std::unique_ptr<FILE, decltype(&std::fclose)> f(host_fopen(p_utf8.c_str(), "rb"), &std::fclose);
+    if (!f) return nullptr;
+    HiblFileHeader hdr{};
+    if (std::fread(&hdr, 1, sizeof hdr, f.get()) != sizeof hdr ||
+        std::memcmp(hdr.magic, "HIBL", 4) != 0 || hdr.version != 1u ||
+        hdr.sky_w == 0 || hdr.sky_h == 0 || hdr.spec_w == 0 || hdr.spec_h == 0 ||
+        hdr.spec_mips == 0 || hdr.spec_mips > 12u) {
+        std::fprintf(stderr, "[hdri] invalid .hibl header in %s\n", p_utf8.c_str());
+        return nullptr;
+    }
+
+    auto read_fp16_tex = [&](uint32_t w, uint32_t h, uint32_t mips) -> std::unique_ptr<Texture> {
+        auto tex = std::make_unique<Texture>();
+        uint8_t *dst = prepare_upload_fmt(*tex, w, h, mips, plume::RenderFormat::R16G16B16A16_FLOAT, 8u);
+        if (!dst) return nullptr;
+        bool ok = true;
+        for (uint32_t l = 0; l < mips && ok; ++l) {
+            const uint32_t lw = std::max(1u, w >> l);
+            const uint32_t lh = std::max(1u, h >> l);
+            const uint32_t row = lw * 8u;
+            const uint32_t pitch = (row + 255u) & ~255u;
+            for (uint32_t y = 0; y < lh && ok; ++y) {
+                ok = (std::fread(dst + tex->offset[l] + size_t(y) * pitch, 1, row, f.get()) == row);
+            }
+        }
+        tex->staging->unmap();
+        if (!ok) return nullptr;
+        tex->pending_upload = true;
+        g_r.uploads.push_back(tex.get());
+        return tex;
+    };
+
+    entry.sky_tex = read_fp16_tex(hdr.sky_w, hdr.sky_h, 1u);
+    entry.spec_tex = read_fp16_tex(hdr.spec_w, hdr.spec_h, hdr.spec_mips);
+    if (!entry.sky_tex || !entry.spec_tex) {
+        entry.sky_tex.reset();
+        entry.spec_tex.reset();
+        return nullptr;
+    }
+    entry.sun_azimuth = hdr.sun_azimuth;
+    entry.sun_elevation = hdr.sun_elevation;
+    entry.flags = hdr.flags;
+    entry.spec_mips = hdr.spec_mips;
+    std::memcpy(entry.horizon_tint, hdr.horizon_tint, sizeof entry.horizon_tint);
+    std::memcpy(entry.sh9, hdr.sh9, sizeof entry.sh9);
+    entry.valid = true;
+    std::fprintf(stderr, "[hdri] loaded resident %s (sky=%ux%u, spec=%ux%u %u mips, sun_az=%.1f deg, flags=%u)\n",
+                 preset.c_str(), hdr.sky_w, hdr.sky_h, hdr.spec_w, hdr.spec_h, hdr.spec_mips,
+                 hdr.sun_azimuth * 57.2957795f, hdr.flags);
+    return &entry;
+}
 
 plume::RenderDescriptorSetDesc sun_receiver_desc() {
     static const plume::RenderDescriptorRange ranges[] = {
@@ -3142,8 +3273,11 @@ plume::RenderDescriptorSetDesc sun_composite_desc() {
         {plume::RenderDescriptorRangeType::TEXTURE, 9, 1},
         {plume::RenderDescriptorRangeType::TEXTURE, 10, 1},
         {plume::RenderDescriptorRangeType::SAMPLER, 11, 1},
+        {plume::RenderDescriptorRangeType::TEXTURE, 12, 1},
+        {plume::RenderDescriptorRangeType::TEXTURE, 13, 1},
+        {plume::RenderDescriptorRangeType::SAMPLER, 14, 1},
     };
-    return plume::RenderDescriptorSetDesc(ranges, 12);
+    return plume::RenderDescriptorSetDesc(ranges, 15);
 }
 
 plume::RenderDescriptorSetDesc hdr_haze_desc() {
@@ -3247,6 +3381,28 @@ bool ensure_sun_maps() {
     if (void *p = maps.night_ubo->map()) {
         std::memset(p, 0, sizeof(GiShadowConstants));
         maps.night_ubo->unmap();
+    }
+    // Dedicated 1x Trilinear sampler for FP16 equirectangular HDRI sky + prefiltered specular (NO 16x aniso!)
+    {
+        RenderSamplerDesc hs;
+        hs.minFilter = hs.magFilter = RenderFilter::LINEAR;
+        hs.mipmapMode = RenderMipmapMode::LINEAR;
+        hs.addressU = RenderTextureAddressMode::WRAP;
+        hs.addressV = RenderTextureAddressMode::CLAMP;
+        hs.addressW = RenderTextureAddressMode::CLAMP;
+        hs.anisotropyEnabled = false;
+        hs.maxAnisotropy = 1;
+        maps.hdri_sampler = g_r.dev->createSampler(hs);
+        RenderSamplerDesc ms;
+        ms.minFilter = ms.magFilter = RenderFilter::LINEAR;
+        ms.mipmapMode = RenderMipmapMode::LINEAR;
+        ms.addressU = RenderTextureAddressMode::WRAP;
+        ms.addressV = RenderTextureAddressMode::WRAP;
+        ms.addressW = RenderTextureAddressMode::CLAMP;
+        ms.anisotropyEnabled = true;
+        ms.maxAnisotropy = 4;
+        maps.micro_sampler = g_r.dev->createSampler(ms);
+        if (!maps.hdri_sampler || !maps.micro_sampler) return false;
     }
 
     const RenderInputSlot slot(0, sizeof(Vertex));
@@ -3542,7 +3698,11 @@ bool bind_sun_target(const gs::hw::NativeSurfaces &surface) {
     cset->setTexture(8, maps.gi_mask.get(), sampled);
     cset->setTexture(9, maps.gbuf_mat.get(), sampled);
     cset->setTexture(10, ensure_micro_detail_tex(), sampled);
-    cset->setSampler(11, g_r.samplers[8].get());
+    cset->setSampler(11, maps.micro_sampler.get());
+    cset->setTexture(12, g_r.white.tex.get(), sampled);
+    cset->setTexture(13, g_r.white.tex.get(), sampled);
+    cset->setSampler(14, maps.hdri_sampler.get()); // Dedicated 1x Trilinear WRAP_U+CLAMP_V for FP16 HDRI!
+    g_hdri_bound_preset.clear();
 
     hset->setTexture(0, maps.hdr_color.get(), sampled);
     hset->setTexture(1, depth.get(), sampled);
@@ -4121,8 +4281,10 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
                         if (is_cutout && !ctex) continue;
                     }
                     const uint32_t orm_u32 = (ctex && ctex->pbr_packed_orm) ? ctex->pbr_packed_orm : pack_orm_u32(1.0f, 0.88f, 0.0f, 0.0f);
+                    const uint8_t clamp_mask = (ctex && ctex->pbr_pack_idx >= 0 && size_t(ctex->pbr_pack_idx) < g_pbr_pack.size())
+                        ? g_pbr_pack[size_t(ctex->pbr_pack_idx)].uv_clamp : 0u;
                     uint32_t pbr_flg = 0u;
-                    plume::RenderDescriptorSet *pbr_ds = (ctex && maps.gbuf_pbr_pipeline) ? gbuf_pbr_set(ctex, 0u, pbr_flg) : nullptr;
+                    plume::RenderDescriptorSet *pbr_ds = (ctex && maps.gbuf_pbr_pipeline) ? gbuf_pbr_set(ctex, clamp_mask, pbr_flg) : nullptr;
                     GbufPipe want_pipe = GbufPipe::Plain;
                     plume::RenderDescriptorSet *want_ds = nullptr;
                     if (pbr_ds) {
@@ -4491,6 +4653,37 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
     ubo.sky_vis_meta[2] = float(kSkyVisResolution);
     ubo.sky_vis_meta[3] = is_day ? 0.85f : 0.45f; // GAP 3 SSGI bounce strength
 
+    // Phase 1: Per-Track Visually Matched FP16 HDRI IBL + Option 1 Visible 4K Sky Dome!
+    const std::string_view trk_name = cooked_world ? cooked_world->name() : std::string_view{};
+    const std::string hdri_preset = hdri_preset_for_track(trk_name, is_day);
+    HdriPackGpu *hdri = ensure_hdri_pack(hdri_preset);
+    if (hdri && hdri->valid && hdri->sky_tex && hdri->spec_tex) {
+        if (!g_r.uploads.empty()) record_uploads(&list);
+        if (g_hdri_bound_preset != hdri_preset && maps.composite_set) {
+            maps.composite_set->setTexture(12, hdri->sky_tex->tex.get(), sampled);
+            maps.composite_set->setTexture(13, hdri->spec_tex->tex.get(), sampled);
+            g_hdri_bound_preset = hdri_preset;
+        }
+        const float track_sun_az = std::atan2(float(input.sun[0]), float(input.sun[2]));
+        // Rotate HDRI around +Y so its real sun disc aligns 1:1 with the track's 3D directional sun!
+        // Note: hdri_rotate_y(d, yaw) maps d -> +yaw, so yaw = hdri_sun_az - track_sun_az maps track sun onto hdri sun!
+        float yaw = hdri->sun_azimuth - track_sun_az;
+        if (hdri_preset == "spring1_day") yaw += 0.55f; // distinct cloud composition for Spring 1
+        const bool vis_sky = !g_classic_sky.load(std::memory_order_relaxed);
+        const bool proc_night = (hdri->flags & 2u) != 0u;
+        const uint32_t hflags = 1u | (vis_sky ? 2u : 0u) | (proc_night ? 4u : 0u);
+        ubo.hdri_meta[0] = yaw;
+        ubo.hdri_meta[1] = float(std::max(1u, hdri->spec_mips) - 1u);
+        ubo.hdri_meta[2] = float(hflags);
+        ubo.hdri_meta[3] = is_day ? 0.92f : 1.00f;
+        std::memcpy(ubo.hdri_hor, hdri->horizon_tint, sizeof ubo.hdri_hor);
+        std::memcpy(ubo.hdri_sh9, hdri->sh9, sizeof ubo.hdri_sh9);
+    } else {
+        std::fill_n(ubo.hdri_meta, 4, 0.0f);
+        std::fill_n(ubo.hdri_hor, 4, 0.0f);
+        std::memset(ubo.hdri_sh9, 0, sizeof ubo.hdri_sh9);
+    }
+
     if (void *dst = maps.night_ubo->map()) {
         std::memcpy(dst, &ubo, sizeof ubo);
         maps.night_ubo->unmap();
@@ -4602,14 +4795,27 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
         RenderPipeline *bound_fx_pipe = nullptr;
         RenderDescriptorSet *bound_fx_ds = nullptr;
         std::vector<Renderer::DeferredFxItem> remaining_fx;
+        // Phase 1 Option 1: draw PASS_SKY horizon landmark cards FIRST (z=0.0, GEQUAL on sky pixels only),
+        // then foreground PASS_PARTICLE & PASS_FLARE!
+        std::stable_partition(g_r.deferred_fx.begin(), g_r.deferred_fx.end(), [](const Renderer::DeferredFxItem &d) {
+            return d.item.p.pass_tag == RenderPassTag::PASS_SKY;
+        });
         for (auto &dfx : g_r.deferred_fx) {
-            if (!(dfx.target == input.target)) {
+            const bool is_sky_card = (dfx.item.p.pass_tag == RenderPassTag::PASS_SKY);
+            const bool target_match = is_sky_card
+                ? (dfx.target.fbp == input.target.fbp && dfx.target.rows == input.target.rows)
+                : (dfx.target == input.target);
+            if (!target_match) {
                 remaining_fx.push_back(std::move(dfx));
                 continue;
             }
             Item &it = dfx.item;
             if (!it.mesh || !it.mesh->buf || !it.mesh->cpu || it.mesh->cpu->indices.empty()) continue;
             uint32_t fkey = it.pipeline & ~(K_MODERN | K_SCENE_INPUTS | K_BOOTSTRAP_QUAD | K_VFX_BILLBOARD | K_STATIC_QUEUE);
+            if (is_sky_card) {
+                // Force GEQUAL depth test, zwrite=0: passes ONLY on sky pixels (depth==0.0), occluded behind hills/walls/cars!
+                fkey = (fkey & ~0xF0u) | (1u << 4) | (0u << 6) | (1u << 7);
+            }
             RenderPipeline *fp = g_r.scene_hdr.pipeline(fkey);
             if (!fp || !static_cast<VulkanGraphicsPipeline *>(fp)->vk) continue;
             Texture *ft = it.tex ? it.tex : &g_r.white;
@@ -4623,10 +4829,11 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
             for (int c = 0; c < 4; ++c) {
                 fpc.cx[c] = float((it.a[0][c] * inv_gw2 + it.a[3][c] * kx) * ws_fx);
                 fpc.cy[c] = float((it.a[1][c] * inv_gh2 + it.a[3][c] * ky) * ws_fx);
-                fpc.cz[c] = float(it.a[2][c] * it.zscale * ws_fx);
+                fpc.cz[c] = is_sky_card ? 0.0f : float(it.a[2][c] * it.zscale * ws_fx);
                 fpc.cw[c] = float(it.a[3][c] * ws_fx);
             }
             // Explicit physical HDR radiance gain by pass tag & blend mode (zero SDR threshold cheating!):
+            //   PASS_SKY horizon cards (city3, treew4, horiz, dark-1): 1.0 (day) / 0.72 (night)
             //   PASS_FLARE (stadium/bridge/sun flares): 3.2 (day) / 4.8 (night) -> true HDR > 1.0!
             //   PASS_PARTICLE additive (sparks/fire/flames): 2.4 (day) / 3.4 (night) -> true HDR > 1.0!
             //   PASS_PARTICLE alpha-blended (dust/smoke): 1.0 (day) / 0.24 (night) -> grounded night dust!
@@ -4635,7 +4842,9 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
             const bool is_add = is_gen ? (((fkey >> 18) & 3u) == 1u && ((fkey >> 20) & 3u) == 0u)
                                        : (bmode == B_ADD || bmode == B_DST_ADD);
             float hdr_gain = is_day ? 1.0f : 0.24f;
-            if (it.p.pass_tag == RenderPassTag::PASS_FLARE) {
+            if (is_sky_card) {
+                hdr_gain = is_day ? 1.0f : 0.72f;
+            } else if (it.p.pass_tag == RenderPassTag::PASS_FLARE) {
                 hdr_gain = is_day ? 3.2f : 4.8f;
             } else if (is_add) {
                 hdr_gain = is_day ? 2.4f : 3.4f;
@@ -7342,6 +7551,17 @@ void finalize(const PreparedWorldStrip *strip) {
         }
     }
     auto emit_pass_item = [&](const Item &em) {
+        if (em.p.pass_tag == RenderPassTag::PASS_SKY && decoupled_gi_active() &&
+            !g_classic_sky.load(std::memory_order_relaxed) && !g_r.draining_deferred_fx) {
+            // Option 1: suppress ONLY the 32 opaque banded 8-bit PS2 sky-dome tiles (Pass 2B fills depth==0 with 4K HDRI),
+            // and defer all horizon landmark cards (ho-1, city3, treew4*, horiz*, ma-trew1, dark-1) to Pass 2C over the 4K HDRI!
+            const bool is_sky_tile = (em.tex && em.tex->mat >= 0 &&
+                                      g_mats[size_t(em.tex->mat)].surface == "sky" &&
+                                      em.tex->alpha_min >= 250);
+            if (is_sky_tile) return;
+            g_r.deferred_fx.push_back({g_r.has_main_target ? g_r.main_target : tg, em});
+            return;
+        }
         if (defer_this_fx) {
             observe_dynamic_light(em);
             g_r.deferred_fx.push_back({tg, em});
@@ -9746,6 +9966,12 @@ void shadow_debug_set(int mode) {
 }
 int shadow_debug_get() {
     return g_shadow_debug_mode.load(std::memory_order_relaxed);
+}
+void shadow_classic_sky_set(bool classic) {
+    g_classic_sky.store(classic, std::memory_order_relaxed);
+}
+bool shadow_classic_sky_get() {
+    return g_classic_sky.load(std::memory_order_relaxed);
 }
 void shadow_sun_set(bool enabled, const float dir[3]) {
     std::lock_guard<std::mutex> lk(g_shadow_lab_mtx);

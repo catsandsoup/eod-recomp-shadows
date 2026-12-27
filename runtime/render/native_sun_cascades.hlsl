@@ -40,6 +40,9 @@ struct GiShadowUBO {
     float4 sky_vis_meta;  // x = inv_2radius, y = active (0 or 1), z = sky_vis_res (512), w = ssgi_strength
     NightTowerData towers[4];
     DynLightData dyn_lights[8];
+    float4 hdri_meta;     // x = yaw_rad, y = max_spec_mip, z = flags (1=active, 2=vis_sky, 4=proc_night), w = sky_exp
+    float4 hdri_hor;      // rgb = procedural night horizon color, w = starfield intensity
+    float4 hdri_sh9[9];   // Pre-convolved L2 Spherical Harmonics diffuse irradiance (9 x float3)
 };
 
 // Pass 2A Receiver bindings (set 0)
@@ -63,6 +66,9 @@ struct GiShadowUBO {
 [[vk::binding(9, 0)]] Texture2D<float4> gbuf_mat;
 [[vk::binding(10, 0)]] Texture2D<float4> micro_detail_tex;
 [[vk::binding(11, 0)]] SamplerState      micro_detail_smp;
+[[vk::binding(12, 0)]] Texture2D<float4> hdri_sky_tex;
+[[vk::binding(13, 0)]] Texture2D<float4> hdri_spec_tex;
+[[vk::binding(14, 0)]] SamplerState      hdri_smp;
 
 // Alpha-tested caster & G-Buffer PBR bindings (set 0)
 [[vk::binding(0, 0)]] Texture2D<float4> caster_tex;
@@ -222,9 +228,12 @@ GbufPixelOut gbuf_ps_common(GbufOut i, bool sample_pbr) {
             const float smooth_w = smoothstep(0.42, 0.68, dot(N_v, N_face));
             N_out = normalize(lerp(N_face, N_v, smooth_w));
         } else {
-            // Deformed/wrecked car metal: keep smooth outward vertex normal while rejecting inverted flips!
+            // Task 0.4: Deformed/wrecked car metal — smoothly crease toward true deformed triangle normal N_face
+            // whenever dent offsets bend a fender away from its original vertex normal N_v (prevents eerily smooth
+            // HDRI reflections across crumpled bodywork!).
             const float align = dot(N_v, N_face);
-            N_out = (align > 0.15) ? N_v : normalize(lerp(N_face, N_v, 0.35));
+            const float crease_w = smoothstep(0.92, 0.45, align);
+            N_out = normalize(lerp(N_v, N_face, crease_w));
         }
     }
 
@@ -928,6 +937,74 @@ MaskOut ps_sun_receiver(float4 position : SV_Position) {
 // PASS 2B: DECOUPLED GI (SKY/DIRT IBL + ROOF OCCLUSION + BENT-NORMAL MULTI-BOUNCE AO
 //          + BILATERAL SSGI) + DIRECT LIGHTS (SUN / MOTIVATED 4-TOWER POOLS / EXHAUST & BUS LIGHTS)
 // ============================================================================
+// ============================================================================
+// PHASE 1: WORLD-SPACE PREFILTERED FP16 HDRI IBL + OPTION 1 4K SKY DOME
+// ============================================================================
+float3 hdri_rotate_y(float3 d, float yaw) {
+    const float s = sin(yaw);
+    const float c = cos(yaw);
+    return float3(d.x * c + d.z * s, d.y, -d.x * s + d.z * c);
+}
+
+float2 hdri_dir_to_uv(float3 d) {
+    const float u = atan2(d.x, d.z) * (0.5 / PI) + 0.5;
+    const float v = acos(clamp(d.y, -1.0, 1.0)) * (1.0 / PI);
+    return float2(u, v);
+}
+
+float3 eval_hdri_sh9(float3 d) {
+    float3 r = gi_comp.hdri_sh9[0].rgb * 0.28209479;
+    r += gi_comp.hdri_sh9[1].rgb * (0.48860251 * d.y);
+    r += gi_comp.hdri_sh9[2].rgb * (0.48860251 * d.z);
+    r += gi_comp.hdri_sh9[3].rgb * (0.48860251 * d.x);
+    r += gi_comp.hdri_sh9[4].rgb * (1.09254843 * d.x * d.y);
+    r += gi_comp.hdri_sh9[5].rgb * (1.09254843 * d.y * d.z);
+    r += gi_comp.hdri_sh9[6].rgb * (0.31539157 * (3.0 * d.z * d.z - 1.0));
+    r += gi_comp.hdri_sh9[7].rgb * (1.09254843 * d.x * d.z);
+    r += gi_comp.hdri_sh9[8].rgb * (0.54627422 * (d.x * d.x - d.y * d.y));
+    return max(r, float3(0.0, 0.0, 0.0));
+}
+
+float3 sample_hdri_specular(float3 R_world, float rough) {
+    const float3 d_rot = hdri_rotate_y(normalize(R_world), gi_comp.hdri_meta.x);
+    const float2 uv = hdri_dir_to_uv(d_rot);
+    const float mip = clamp(rough * gi_comp.hdri_meta.y, 0.0, gi_comp.hdri_meta.y);
+    return max(hdri_spec_tex.SampleLevel(hdri_smp, uv, mip).rgb, float3(0.0, 0.0, 0.0));
+}
+
+float hash31_star(float3 p) {
+    p = frac(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return frac((p.x + p.y) * p.z);
+}
+
+float3 eval_procedural_night_sky(float3 V_dir) {
+    const float elev = saturate(V_dir.y);
+    const float3 hor_col = gi_comp.hdri_hor.rgb;
+    const float3 zen_col = hor_col * 0.12 + float3(0.002, 0.003, 0.005);
+    const float h_glow = exp(-abs(V_dir.y) * 6.8) * smoothstep(-0.18, 0.02, V_dir.y);
+    float3 sky = lerp(zen_col, hor_col * 1.15, h_glow);
+
+    // Crisp multi-scale 3D starfield above horizon (Anoka/Gilroy/Baxter/Bemidji — zero horizon tree clutter!)
+    const float star_int = gi_comp.hdri_hor.w;
+    if (star_int > 0.01 && V_dir.y > 0.02) {
+        const float star_vis = smoothstep(0.03, 0.24, elev) * star_int;
+        const float3 g1 = floor(V_dir * 320.0);
+        const float3 f1 = frac(V_dir * 320.0) - 0.5;
+        const float r1 = hash31_star(g1);
+        const float s1 = step(0.9965, r1) * smoothstep(0.32, 0.04, length(f1));
+
+        const float3 g2 = floor(V_dir * 640.0 + 19.3);
+        const float3 f2 = frac(V_dir * 640.0 + 19.3) - 0.5;
+        const float r2 = hash31_star(g2);
+        const float s2 = step(0.9950, r2) * smoothstep(0.34, 0.05, length(f2)) * 0.45;
+
+        const float3 star_tint = lerp(float3(0.78, 0.88, 1.0), float3(1.0, 0.94, 0.84), frac(r1 * 43.17));
+        sky += star_tint * ((s1 * (0.7 + 0.9 * frac(r1 * 17.3)) + s2) * star_vis * 0.55);
+    }
+    return sky;
+}
+
 float4 non_gbuf_hdr_passthrough(float3 albedo_srgb, float daylight, bool hdr_out) {
     if (!hdr_out) return float4(albedo_srgb, 1.0);
     float3 lin = srgb_to_linear(albedo_srgb);
@@ -948,10 +1025,31 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
     const float3 albedo_srgb = albedo_copy.Load(int3(spx, 0)).rgb;
     const bool hdr_out = (sun.surface.z < 0.5 || sun.surface.z >= 7.5);
     const float day_flag = gi_comp.cam_pos_day.w;
+    const uint hdri_flags = uint(round(gi_comp.hdri_meta.z));
+    const bool hdri_active = ((hdri_flags & 1u) != 0u);
+    const bool hdri_vis_sky = ((hdri_flags & 2u) != 0u);
+    const bool hdri_proc_night = ((hdri_flags & 4u) != 0u);
 
     const float depth_c = comp_scene_depth.Load(int3(spx, 0));
-    // Sky / Backdrop / Unlit far plane -> untouched linear HDR (or exact sRGB in diagnostic modes)!
-    if (depth_c <= 1.0e-5) return non_gbuf_hdr_passthrough(albedo_srgb, day_flag, hdr_out);
+    // Sky pixels (depth == 0.0 Reversed-Z far): Option 1 4K FP16 HDRI Sky Dome (or Classic PS2 sky toggle)!
+    if (depth_c <= 1.0e-5) {
+        if (hdri_active && hdri_vis_sky) {
+            const float2 ndc_s = position.xy * sun.surface.xy * 2.0 - 1.0;
+            const float3 ray_s = float3(ndc_s, 1.0);
+            const float3 V_sky = normalize(float3(dot(gi_comp.world_ray_x.xyz, ray_s),
+                                                  dot(gi_comp.world_ray_y.xyz, ray_s),
+                                                  dot(gi_comp.world_ray_z.xyz, ray_s)));
+            float3 sky_lin = float3(0.0, 0.0, 0.0);
+            if (hdri_proc_night) {
+                sky_lin = eval_procedural_night_sky(V_sky);
+            } else {
+                const float3 d_rot = hdri_rotate_y(V_sky, gi_comp.hdri_meta.x);
+                sky_lin = max(hdri_sky_tex.SampleLevel(hdri_smp, hdri_dir_to_uv(d_rot), 0.0).rgb, 0.0) * gi_comp.hdri_meta.w;
+            }
+            return hdr_out ? float4(sky_lin, 1.0) : float4(soft_hdr_to_srgb(sky_lin), 1.0);
+        }
+        return non_gbuf_hdr_passthrough(albedo_srgb, day_flag, hdr_out);
+    }
 
     const float z_c = sun.ray_x.w / max(depth_c - sun.ray_y.w, 1e-7);
     if (z_c < sun.transition.z * 0.99) return non_gbuf_hdr_passthrough(albedo_srgb, day_flag, hdr_out);
@@ -1080,25 +1178,25 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
     if (det_fade > 0.005) {
         float2 uv_eval = uv_macro;
         float h_cur = 0.5;
-        const float pom_fade = is_horiz ? ((1.0 - smoothstep(14.0, 34.0, z_c)) * det_fade) : 0.0;
+        const float pom_fade = is_horiz ? ((1.0 - smoothstep(10.0, 22.0, z_c)) * det_fade) : 0.0;
 
-        // 8-Step World-Space Parallax Occlusion Mapping (POM) on horizontal PASS_TRACK dirt/grass (<34m)
+        // 6-Step World-Space Parallax Occlusion Mapping (POM) with true 16-bit-normalized CC0 displacement (<22m)
         if (pom_fade > 0.02) {
             const float2 view_xz = float2(-V.x, -V.z) / max(abs(V.y), 0.30);
-            const float2 p_delta = clamp(view_xz, float2(-2.2, -2.2), float2(2.2, 2.2)) * (0.042 * pom_fade);
-            const float layer_step = 1.0 / 8.0;
+            const float2 p_delta = clamp(view_xz, float2(-2.0, -2.0), float2(2.0, 2.0)) * (0.036 * pom_fade);
+            const float layer_step = 1.0 / 6.0;
             const float2 uv_step = p_delta * layer_step;
             float layer_d = 0.0;
             float2 cur_uv = uv_macro;
             float prev_h = 1.0;
-            float cur_h = saturate((micro_detail_tex.SampleGrad(micro_detail_smp, cur_uv, duv_mx, duv_my).a - 0.80) * 5.0);
+            float cur_h = micro_detail_tex.SampleGrad(micro_detail_smp, cur_uv, duv_mx, duv_my).a;
             [unroll]
-            for (int step_i = 0; step_i < 8; ++step_i) {
+            for (int step_i = 0; step_i < 6; ++step_i) {
                 if (layer_d >= cur_h) break;
                 prev_h = cur_h;
                 cur_uv -= uv_step;
                 layer_d += layer_step;
-                cur_h = saturate((micro_detail_tex.SampleGrad(micro_detail_smp, cur_uv, duv_mx, duv_my).a - 0.80) * 5.0);
+                cur_h = micro_detail_tex.SampleGrad(micro_detail_smp, cur_uv, duv_mx, duv_my).a;
             }
             const float2 prev_uv = cur_uv + uv_step;
             const float after_d = cur_h - layer_d;
@@ -1111,13 +1209,13 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
             const float3 L_pom = (gi_comp.cam_pos_day.w > 0.5)
                                      ? normalize(gi_comp.sun_dir_int.xyz)
                                      : normalize(float3(0.35, 0.72, -0.45));
-            const float2 l_off = L_pom.xz / max(abs(L_pom.y), 0.35) * (0.022 * pom_fade);
-            const float h_lit = saturate((micro_detail_tex.SampleGrad(micro_detail_smp, uv_eval + l_off, duv_mx, duv_my).a - 0.80) * 5.0);
-            pom_self_shadow = lerp(1.0, saturate(1.0 - max(0.0, h_lit - h_cur) * 1.85), pom_fade);
+            const float2 l_off = L_pom.xz / max(abs(L_pom.y), 0.35) * (0.020 * pom_fade);
+            const float h_lit = micro_detail_tex.SampleGrad(micro_detail_smp, uv_eval + l_off, duv_mx, duv_my).a;
+            pom_self_shadow = lerp(1.0, saturate(1.0 - max(0.0, h_lit - h_cur) * 1.95), pom_fade);
         }
 
         const float4 det_m = micro_detail_tex.SampleGrad(micro_detail_smp, uv_eval, duv_mx, duv_my);
-        if (pom_fade <= 0.02) h_cur = saturate((det_m.a - 0.80) * 5.0);
+        if (pom_fade <= 0.02) h_cur = det_m.a;
 
         // Second high-frequency rotated grain octave (~3.0 tiles/m) so foreground dirt & grass stay crisp up close
         const float2 uv_fine = float2(uv_eval.x * 2.6 - uv_eval.y * 1.5, uv_eval.x * 1.5 + uv_eval.y * 2.6);
@@ -1205,16 +1303,27 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
     const float3 sky_hor = gi_comp.sky_hor_fog.rgb * lerp(0.45, 1.0, sky_vis);
     const float3 grd_col = gi_comp.ground_meta.rgb * lerp(0.76, 1.0, sky_vis);
 
-    // GAP 10: Sample Sky/Horizon/Ground IBL with Bent Normal N_bent!
-    const float up_w   = saturate(N_bent.y);
-    const float down_w = saturate(-N_bent.y);
-    const float hor_w  = saturate(1.0 - abs(N_bent.y));
-    const float sun_side = saturate(dot(N_bent, L_sun) * 0.5 + 0.5);
-    const float3 hor_dir = (daylight > 0.5)
-        ? lerp(sky_hor * float3(0.84, 0.94, 1.15),
-               sky_hor * float3(1.12, 1.03, 0.90), sun_side * (1.0 - overcast_t * 0.7))
-        : sky_hor;
-    const float3 sky_ibl_diff = sky_zen * up_w + hor_dir * hor_w + grd_col * down_w;
+    // GAP 10 + Phase 1: Evaluate True World-Space HDRI SH9 Diffuse Irradiance with Bent Normal N_bent!
+    // (Falls back cleanly to analytical hemisphere only if no .hibl pack is present.)
+    float3 sky_ibl_diff;
+    if (hdri_active) {
+        const float3 nb_rot = hdri_rotate_y(N_bent, gi_comp.hdri_meta.x);
+        const float3 sh_diff = eval_hdri_sh9(nb_rot) * (daylight > 0.5 ? 0.58 : 1.08);
+        const float down_b = saturate(-N_bent.y);
+        const float sv_floor = (daylight > 0.5) ? 0.18 : 0.24;
+        // Preserve warm track-dirt bounce on downward-facing undercarriages + strict sky_vis roof gate indoors!
+        sky_ibl_diff = lerp(sh_diff * lerp(sv_floor, 1.0, sky_vis), grd_col, down_b * 0.65);
+    } else {
+        const float up_w   = saturate(N_bent.y);
+        const float down_w = saturate(-N_bent.y);
+        const float hor_w  = saturate(1.0 - abs(N_bent.y));
+        const float sun_side = saturate(dot(N_bent, L_sun) * 0.5 + 0.5);
+        const float3 hor_dir = (daylight > 0.5)
+            ? lerp(sky_hor * float3(0.84, 0.94, 1.15),
+                   sky_hor * float3(1.12, 1.03, 0.90), sun_side * (1.0 - overcast_t * 0.7))
+            : sky_hor;
+        sky_ibl_diff = sky_zen * up_w + hor_dir * hor_w + grd_col * down_w;
+    }
 
     // LAYER 4: INDIRECT SHADOWING (BILATERAL MULTI-BOUNCE GTAO * MICRO-AO — INDIRECT BUCKET ONLY!)
     const float ao_str = (daylight > 0.5) ? 0.85 : 0.90;
@@ -1225,7 +1334,7 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
     const float3 indirect_irrad = sky_ibl_diff * gi_comp.sky_top_amb.w + ssgi_lin * 0.68;
     const float3 indirect_diff  = diffuse_col * indirect_irrad * mb_ao;
 
-    // LAYER 2A: FILAMENT INDIRECT SPECULAR IBL + FDEZ-AGUERA MULTI-SCATTER + LAGARDE SPECULAR OCCLUSION!
+    // LAYER 2A + PHASE 1: WORLD-SPACE PREFILTERED FP16 HDRI SPECULAR IBL + FDEZ-AGUERA MULTI-SCATTER!
     const float NoV = max(dot(N, V), 1e-4);
     const float2 dfg = env_brdf_approx(NoV, roughness);
     const float3 energy_comp = 1.0 + F0 * (1.0 / max(dfg.x + dfg.y, 0.05) - 1.0);
@@ -1234,20 +1343,24 @@ float4 ps_sun_composite(float4 position : SV_Position) : SV_Target0 {
     // Blend reflection vector toward bent normal (stronger on rough surfaces) so occluded crevices darken cleanly!
     const float3 N_refl = normalize(lerp(N, N_bent, lerp(0.35, 0.85, roughness)));
     const float3 R_ibl = reflect(-V, N_refl);
-    const float3 env_spec = sample_pbr_env_ibl(R_ibl, roughness, sky_zen, sky_hor, grd_col,
-                                               L_sun, gi_comp.sun_col_exp.rgb, daylight, overcast_t, sky_vis);
+    const float3 env_spec = hdri_active
+        ? (sample_hdri_specular(R_ibl, roughness) * (daylight > 0.5 ? 0.82 : 1.35) * lerp(0.14, 1.0, sky_vis))
+        : sample_pbr_env_ibl(R_ibl, roughness, sky_zen, sky_hor, grd_col,
+                             L_sun, gi_comp.sun_col_exp.rgb, daylight, overcast_t, sky_vis);
 
     // Lagarde Specular Occlusion * Roof Sky Visibility (zero bright sky leaks in wheel wells or Welch roof!)
-    const float spec_occ = compute_specular_occlusion(NoV, ao_vis, roughness) * lerp(0.18, 1.0, sky_vis);
+    const float spec_occ = compute_specular_occlusion(NoV, ao_vis, roughness) * lerp(0.14, 1.0, sky_vis);
     // Keep very rough matte dirt/hay/rubber strictly matte (no oily night plastic sheen!)
-    const float rough_ibl_atten = lerp(1.0, (daylight > 0.5 ? 0.42 : 0.18), smoothstep(0.72, 0.92, roughness));
+    const float rough_ibl_atten = lerp(1.0, (daylight > 0.5 ? 0.42 : 0.22), smoothstep(0.72, 0.92, roughness));
     float3 indirect_spec = env_spec * spec_brdf_ibl * spec_occ * gi_comp.sky_top_amb.w * rough_ibl_atten;
 
     if (clearcoat > 0.01) {
         const float coat_f = (0.04 + 0.96 * pow(1.0 - NoV, 5.0)) * clearcoat;
         const float coat_so = compute_specular_occlusion(NoV, ao_vis, coat_rough) * sky_vis;
-        const float3 env_coat = sample_pbr_env_ibl(reflect(-V, N), coat_rough, sky_zen, sky_hor, grd_col,
-                                                   L_sun, gi_comp.sun_col_exp.rgb, daylight, overcast_t, sky_vis);
+        const float3 env_coat = hdri_active
+            ? (sample_hdri_specular(reflect(-V, N), coat_rough) * (daylight > 0.5 ? 0.88 : 1.35) * sky_vis)
+            : sample_pbr_env_ibl(reflect(-V, N), coat_rough, sky_zen, sky_hor, grd_col,
+                                 L_sun, gi_comp.sun_col_exp.rgb, daylight, overcast_t, sky_vis);
         indirect_spec = indirect_spec * (1.0 - coat_f) + env_coat * coat_f * coat_so * gi_comp.sky_top_amb.w * 0.85;
     }
 

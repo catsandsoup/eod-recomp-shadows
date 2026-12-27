@@ -34,3 +34,5 @@ dist/SHA256SUMS-*.txt
 debug_inspect/
 assets/pbr_pack/*.htx
 assets/pbr_cc0/
+assets/hdri_cc0/
+assets/hdri_pack/

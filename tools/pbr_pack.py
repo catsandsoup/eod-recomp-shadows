@@ -158,12 +158,12 @@ def main():
 
     # Pre-load CC0 photogrammetry scans
     cc0_maps = {}
-    for slot in ("dirt", "grass", "concrete", "wood", "asphalt", "rubber", "painted_metal", "painted_metal2", "rust"):
+    for slot in ("dirt", "dirt_disp", "grass", "concrete", "wood", "asphalt", "rubber", "painted_metal", "painted_metal2", "rust"):
         sdir = args.cc0 / slot
         if not sdir.is_dir():
             continue
         entry = {}
-        for k, mode in (("color", "RGBA"), ("normal_gl", "RGBA"), ("roughness", "L"), ("ao", "L")):
+        for k, mode in (("color", "RGBA"), ("normal_gl", "RGBA"), ("roughness", "L"), ("ao", "L"), ("displacement", "L")):
             p = sdir / f"{k}.png"
             if p.is_file():
                 entry[k] = Image.open(p).convert(mode)
@@ -216,34 +216,45 @@ def main():
                 raw_cache[key] = str(p)
             return raw_cache[key]
 
-        # 1. Build 1024x1024 World-Space Micro-Detail Overlay directly from CC0 Gravel043 scan!
+        # 1. Build 1024x1024 World-Space Micro-Detail Overlay with REAL CC0 Displacement Height (rocky_trail_02)!
         micro_out = args.out / "world_micro_detail.htx"
-        dnrm = get_cc0_raw("dirt", "normal_gl", 1024, 1024)
-        drgh = get_cc0_raw("dirt", "roughness", 1024, 1024)
-        dao  = get_cc0_raw("dirt", "ao", 1024, 1024)
+        disp_slot = "dirt_disp" if ("dirt_disp" in cc0_maps and "displacement" in cc0_maps["dirt_disp"]) else "dirt"
+        dnrm = get_cc0_raw(disp_slot, "normal_gl", 1024, 1024)
+        drgh = get_cc0_raw(disp_slot, "roughness", 1024, 1024)
+        ddisp = get_cc0_raw(disp_slot, "displacement", 1024, 1024)
+        if ddisp == "-":
+            ddisp = get_cc0_raw(disp_slot, "ao", 1024, 1024)
         if dnrm != "-":
-            subprocess.run([str(bin_path), "micro_cc0", dnrm, drgh, dao, "1024", "1024", str(micro_out)], check=True)
-            print(f"[pbr_pack] Built 1K CC0 world micro-detail overlay -> {micro_out.name} ({micro_out.stat().st_size / (1024*1024):.1f} MB)")
+            subprocess.run([str(bin_path), "micro_cc0", dnrm, drgh, ddisp, "1024", "1024", str(micro_out)], check=True)
+            print(f"[pbr_pack] Built 1K CC0 world micro-detail + REAL displacement overlay ({disp_slot}) -> {micro_out.name} ({micro_out.stat().st_size / (1024*1024):.1f} MB)")
 
         # 2. Pack all Vertical-Slice + Anoka Pilot targets
         targets = select_vertical_slice_entries(manifest)
         print(f"[pbr_pack] Validating & packing {len(targets)} CC0 Vertical-Slice + Anoka Pilot assets...")
 
-        rows = ["# indexKey\tpaletteKey\tw\th\ttex_name\tbible_class\trough\tmetal\tcoat\tnormal_str\tnrm_file\torm_file\talb_file"]
+        rows = ["# indexKey\tpaletteKey\tw\th\ttex_name\tbible_class\trough\tmetal\tcoat\tnormal_str\tnrm_file\torm_file\talb_file\tuv_clamp"]
         total_bytes = micro_out.stat().st_size if micro_out.exists() else 0
         counts_by_res = {}
 
         for idx, e in enumerate(targets):
             ident = e["identity"]
             b1 = e["bucket1_uv"]
+            b1a = e.get("bucket1_alpha") or {}
             b2 = e["bucket2_material_bible"]
             b3 = e["bucket3_delighting"]
             cls = b2["class"]
             bible = bible_map[cls]
             tile = (b1["uv_mode"] == "tile")
+            alpha_mode = b1a.get("alpha_mode", "opaque")
+            alpha_min = int(b1a.get("alpha_min", 255))
+            alpha_max = int(b1a.get("alpha_max", 255))
             is_decal = bool(b2["is_sign_or_decal"])
             mpt = b1["meters_per_tile"] or 2.0
             tlow = e["texture_name"].split("->")[-1].lower()
+            is_translucent_overlay = (cls != "car_paint") and (
+                alpha_mode == "translucent" or alpha_max < 245 or
+                any(k in tlow for k in ("trkwear", "trkwea", "skid"))
+            )
             is_wheel_hub = (cls == "rubber") and any(
                 k in tlow for k in ("tire.t", "mustire", "comtire", "bustire", "wheel", "rim")
             )
@@ -284,7 +295,7 @@ def main():
                 col_arg = nrm_arg = rgh_arg = ao_arg = rst_arg = "-"
 
             # Scale-aware slope & normal strength
-            if cls == "car_paint" or cls == "metal_chrome" or is_decal:
+            if cls == "car_paint" or cls == "metal_chrome" or is_decal or is_translucent_overlay:
                 slope_scale, nrm_str = 0.0, 0.0
             elif cls == "dirt":
                 slope_scale = 2.0 if mpt <= 4.5 else 1.7
@@ -304,10 +315,13 @@ def main():
             else:
                 slope_scale, nrm_str = 2.0, 0.65
 
-            # High-res delighted/color-matched albedo for tiling CC0 track surfaces & props;
-            # NEVER replace albedo on vehicles (car_paint / shared_vehicle_parts) or signs/decals!
+            # High-res delighted/color-matched albedo for OPAQUE tiling CC0 track surfaces & props,
+            # PLUS 100% UV-locked physical sRGB luminance clamping (35-235 sRGB) on car_paint (Task 1.5)!
+            # NEVER overwrite translucent road-wear/skidmark decals (trkwear.tex, alpha_max<245) — keeps alpha clean!
             need_alb = False
-            if cls != "car_paint" and e["source_group"] != "shared_vehicle_parts" and not is_decal:
+            if cls == "car_paint":
+                need_alb = True
+            elif e["source_group"] != "shared_vehicle_parts" and not is_decal and not is_translucent_overlay:
                 if col_arg != "-" and tile and cls in ("dirt", "grass", "asphalt", "hay", "concrete", "wood", "rubber"):
                     need_alb = True
                 elif b3["needs_delighting"] and cls in ("hay", "rubber", "dirt", "grass", "concrete", "wood"):
@@ -346,6 +360,7 @@ def main():
             if need_alb:
                 total_bytes += (args.out / alb_file).stat().st_size
 
+            uv_clamp = 0 if tile else 3
             rows.append("\t".join([
                 ident["indexKey"],
                 ident["paletteKey"],
@@ -360,6 +375,7 @@ def main():
                 nrm_file,
                 orm_file,
                 alb_file,
+                str(uv_clamp),
             ]))
 
     manifest_tsv = args.out / "manifest.tsv"

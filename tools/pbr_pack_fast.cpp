@@ -74,10 +74,9 @@ void enforce_seamless_rgba(std::vector<uint8_t> &img, uint32_t w, uint32_t h) {
             const uint32_t sx = (x + hx) % w;
             const size_t d = (size_t(y) * w + x) * 4;
             const size_t s = (size_t(sy) * w + sx) * 4;
-            for (int c = 0; c < 3; ++c) {
+            for (int c = 0; c < 4; ++c) {
                 img[d + c] = u8(src[d + c] * w_center + src[s + c] * (1.0f - w_center));
             }
-            img[d + 3] = 255;
         }
     }
 }
@@ -407,7 +406,26 @@ int main(int argc, char **argv) {
             packed[i * 4 + 0] = cnrm[i * 4 + 0];
             packed[i * 4 + 1] = cnrm[i * 4 + 1];
             packed[i * 4 + 2] = has_r ? crgh[i] : 128;
-            packed[i * 4 + 3] = has_a ? u8(clampf(0.80f + 0.20f * (cao[i] / 255.0f), 0.78f, 1.0f) * 255.0f) : 255;
+            // Full [0..255] real CC0 photogrammetry displacement height for 8-step world-space POM!
+            packed[i * 4 + 3] = has_a ? cao[i] : 128;
+        }
+        // Make displacement height seamlessly periodic along edges (matching normal map periodicity!)
+        if (has_a) {
+            const uint32_t hx = w / 2, hy = h / 2;
+            std::vector<uint8_t> hsrc(N);
+            for (size_t i = 0; i < N; ++i) hsrc[i] = packed[i * 4 + 3];
+            constexpr float kPiLocal = 3.14159265358979323846f;
+            for (uint32_t y = 0; y < h; ++y) {
+                const float wy = 0.5f - 0.5f * std::cos(2.0f * kPiLocal * float(y) / float(h));
+                const uint32_t sy = (y + hy) % h;
+                for (uint32_t x = 0; x < w; ++x) {
+                    const float wx = 0.5f - 0.5f * std::cos(2.0f * kPiLocal * float(x) / float(w));
+                    const float wc = wx * wy;
+                    const uint32_t sx = (x + hx) % w;
+                    const float v = hsrc[size_t(y) * w + x] * wc + hsrc[size_t(sy) * w + sx] * (1.0f - wc);
+                    packed[(size_t(y) * w + x) * 4 + 3] = u8(v);
+                }
+            }
         }
         std::vector<std::vector<uint8_t>> mips;
         build_rgba_mips(w, h, packed, mips);
@@ -479,7 +497,9 @@ int main(int argc, char **argv) {
     if (have_cc0_nrm && tile) enforce_seamless_normal(cc0_nrm, w, h);
     if (have_cc0_rough && tile) enforce_seamless_gray(cc0_rough, w, h);
     if (have_cc0_ao && tile) enforce_seamless_gray(cc0_ao, w, h);
-    if (tile && cls != "car_paint" && !is_decal) {
+    uint8_t retail_min_a = 255;
+    for (size_t i = 0; i < N; ++i) retail_min_a = std::min(retail_min_a, retail[i * 4 + 3]);
+    if (tile && cls != "car_paint" && !is_decal && retail_min_a >= 250) {
         enforce_seamless_rgba(retail, w, h);
     }
 
@@ -573,6 +593,31 @@ int main(int argc, char **argv) {
                 orm[o+1] = u8(rough * 255.0f);
                 orm[o+2] = u8(metal * 255.0f);
                 orm[o+3] = u8(coat * 255.0f);
+            }
+        }
+        // Task 1.5: 100% UV-locked physical sRGB luminance clamping (35-235 sRGB) on car_paint!
+        // Lifts crushed PS2 wheel-well shadows & prevents clipped whites under AgX + HDRI without shifting a single decal pixel.
+        if (need_alb && std::strcmp(out_alb, "-") != 0) {
+            alb.resize(N * 4);
+            const float lo = std::max(alb_lo, 35.0f);
+            const float hi = std::min(alb_hi, 235.0f);
+            for (size_t i = 0; i < N; ++i) {
+                const size_t o = i * 4;
+                float nr = retail[o], ng = retail[o+1], nb_c = retail[o+2];
+                const float lum = 0.2126f * nr + 0.7152f * ng + 0.0722f * nb_c;
+                if (lum < lo && lum > 4.0f) {
+                    const float target = lo * 0.55f + lum * 0.45f;
+                    const float sc = target / lum;
+                    nr *= sc; ng *= sc; nb_c *= sc;
+                } else if (lum > hi) {
+                    const float target = hi * 0.80f + lum * 0.20f;
+                    const float sc = target / lum;
+                    nr *= sc; ng *= sc; nb_c *= sc;
+                }
+                alb[o]   = u8(nr);
+                alb[o+1] = u8(ng);
+                alb[o+2] = u8(nb_c);
+                alb[o+3] = retail[o+3];
             }
         }
     } else {
@@ -691,9 +736,13 @@ int main(int argc, char **argv) {
                     const float cb = (retail[o+2] * rw + float(nb[o+2] * (b_ret / b_nb)) * cw) * micro_mod;
                     const float lum = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb;
                     float nr = cr, ng = cg, nb_c = cb;
-                    if (lum < alb_lo && lum > 1.0f) {
-                        const float sc = (alb_lo * 0.70f + lum * 0.30f) / lum;
-                        nr *= sc; ng *= sc; nb_c *= sc;
+                    if (lum < alb_lo) {
+                        const float target = alb_lo * 0.70f + lum * 0.30f;
+                        const float mul = (lum > 8.0f) ? std::min(target / lum, 2.2f) : 1.0f;
+                        nr *= mul; ng *= mul; nb_c *= mul;
+                        const float lum2 = 0.2126f * nr + 0.7152f * ng + 0.0722f * nb_c;
+                        const float add = std::max(0.0f, target - lum2);
+                        nr += add; ng += add; nb_c += add;
                     } else if (lum > alb_hi) {
                         const float sc = (alb_hi * 0.80f + lum * 0.20f) / lum;
                         nr *= sc; ng *= sc; nb_c *= sc;
@@ -714,8 +763,11 @@ int main(int argc, char **argv) {
                     const float lum = 0.2126f * nr + 0.7152f * ng + 0.0722f * nb_c;
                     if (lum < alb_lo) {
                         const float target = alb_lo * 0.65f + lum * 0.35f;
-                        if (lum <= 2.0f) nr = ng = nb_c = target;
-                        else { const float sc = target / lum; nr *= sc; ng *= sc; nb_c *= sc; }
+                        const float mul = (lum > 8.0f) ? std::min(target / lum, 2.2f) : 1.0f;
+                        nr *= mul; ng *= mul; nb_c *= mul;
+                        const float lum2 = 0.2126f * nr + 0.7152f * ng + 0.0722f * nb_c;
+                        const float add = std::max(0.0f, target - lum2);
+                        nr += add; ng += add; nb_c += add;
                     } else if (lum > alb_hi) {
                         const float sc = (alb_hi * 0.75f + lum * 0.25f) / lum;
                         nr *= sc; ng *= sc; nb_c *= sc;

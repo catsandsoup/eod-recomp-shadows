@@ -2220,8 +2220,12 @@ void execute_on_ee(const std::shared_ptr<PendingReq> &pr) {
     if (cmd == "shadow.debug") {
         const int mode = read_int_field(req, "mode", 0);
         native::shadow_debug_set(mode);
+        if (req.contains("classic_sky")) {
+            native::shadow_classic_sky_set(read_boolish(req, "classic_sky", false));
+        }
         Json r = make_base_reply(req, true);
         r["mode"] = native::shadow_debug_get();
+        r["classic_sky"] = native::shadow_classic_sky_get();
         finish_req(pr, std::move(r));
         return;
     }

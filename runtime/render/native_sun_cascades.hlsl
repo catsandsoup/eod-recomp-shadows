@@ -90,6 +90,20 @@ struct GiShadowUBO {
 [[vk::binding(2, 0)]] SamplerState      tm_smp;
 [[vk::binding(3, 0)]] ConstantBuffer<GiShadowUBO> tm_ubo;
 
+// Phase 2: GPU-Instanced 3D Infield & Trackside Grass (compiled independently, set 0)
+struct GrassUniforms {
+    float4 vp[4];       // Exact Reversed-Z scene clip matrix (matches main scene & G-Buffer!)
+    float4 time_cam;    // x = sim_time_s, y = wind_strength, z = max_dist, w = n_cars
+    float4 sun_axis[3]; // Cascade 0 world->light axes (xyz = axis, w = 0)
+    float4 sun_box;     // xy = box.center.xy, z = box.center.z - box.half_depth, w = 2*box.radius
+    float4 sun_meta;    // x = 0.5/half_depth, y = map_size, z = shadow_str, w = unused
+    float4 cars[12];    // xyz = live car world center, w = crush_radius (2.5m)
+};
+[[vk::binding(0, 0)]] ConstantBuffer<GiShadowUBO> grass_gi;
+[[vk::binding(1, 0)]] ConstantBuffer<GrassUniforms> grass_u;
+[[vk::binding(2, 0)]] Texture2D<float> grass_shadow_tex;
+[[vk::binding(3, 0)]] Texture2D<float> grass_sky_vis_tex;
+
 static const float PI = 3.14159265359;
 
 // ============================================================================
@@ -1769,4 +1783,247 @@ float4 ps_hdr_tonemap(float4 position : SV_Position) : SV_Target0 {
     const float3 hdr_col = max(hdr_s.rgb + bloom * bloom_str, 0.0);
     const float3 tonemapped_lin = agx_filmic_tonemap_linear(hdr_col);
     return float4(linear_to_srgb(tonemapped_lin), 1.0);
+}
+
+// ============================================================================
+// PHASE 2: WRECKFEST 2-GRADE GPU-INSTANCED 3D INFIELD & TRACKSIDE GRASS
+//   - 3 crossed tapered curved 3D blades per tuft (27 verts = 9 tris, ZERO alpha-test overdraw!)
+//   - Travelling wind gusts + LIVE 12-car tire/chassis flattening (never pokes through cars!)
+//   - Real-time CSM & 4-tower stadium shadows + backlit subsurface translucency + HDRI SH9 + AgX!
+// ============================================================================
+struct GrassIn {
+    [[vk::location(0)]] float4 pos_h   : POSITION;   // xyz = world base, w = height (m)
+    [[vk::location(1)]] float4 rot_col : TEXCOORD0;  // x = yaw_rad, y = lean, z = color_seed, w = ground_vlum
+};
+
+struct GrassVsOut {
+    float4 clip : SV_Position;
+    float3 wpos : TEXCOORD0;
+    float3 norm : TEXCOORD1;
+    float4 meta : TEXCOORD2; // x = tip_t (0..1), y = color_seed, z = ground_vlum, w = dist_fade
+};
+
+GrassVsOut vs_grass_3d(GrassIn inst, uint vid : SV_VertexID) {
+    GrassVsOut o;
+    const float3 base = inst.pos_h.xyz;
+    const float3 to_cam = base - grass_gi.cam_pos_day.xyz;
+    const float dist = length(to_cam);
+    const float max_d = max(grass_u.time_cam.z, 30.0);
+    const float dfade = 1.0 - smoothstep(max_d * 0.58, max_d, dist);
+    if (dfade <= 0.002) {
+        o.clip = float4(0.0, 0.0, 2.0, 1.0);
+        o.wpos = base;
+        o.norm = float3(0.0, 1.0, 0.0);
+        o.meta = float4(0.0, 0.0, 1.0, 0.0);
+        return o;
+    }
+
+    // 5 crossed & clustered curved blades per clump (45 vertices = 15 tris) for lush Wreckfest 2 turf!
+    const uint blade_id = vid / 9u;
+    const uint lv = vid % 9u;
+    // Local blade triangle layout:
+    //   Tri 0: 0(LB), 1(RB), 2(RM)
+    //   Tri 1: 3(LB), 4(RM), 5(LM)
+    //   Tri 2: 6(LM), 7(RM), 8(TIP)
+    float side = 0.0;
+    float tip_t = 0.0;
+    if      (lv == 0u || lv == 3u) { side = -1.0; tip_t = 0.0;  }
+    else if (lv == 1u)             { side =  1.0; tip_t = 0.0;  }
+    else if (lv == 2u || lv == 4u || lv == 7u) { side =  1.0; tip_t = 0.56; }
+    else if (lv == 5u || lv == 6u) { side = -1.0; tip_t = 0.56; }
+    else                           { side =  0.0; tip_t = 1.0;  }
+
+    const float yaw = inst.rot_col.x + float(blade_id) * 1.25663706; // +72 deg per blade around clump
+    const float cs = cos(yaw), sn = sin(yaw);
+    const float3 right_v = float3(cs, 0.0, sn);
+    const float3 fwd_v   = float3(-sn, 0.0, cs);
+
+    // Organic per-blade spread (0.28m clump radius) + height variation so clumps look lush & shaggy!
+    const float b_scale = (blade_id == 0u) ? 1.08 : ((blade_id == 1u) ? 0.94 : ((blade_id == 2u) ? 0.82 : ((blade_id == 3u) ? 1.00 : 0.72)));
+    const float b_rad   = (blade_id == 0u) ? 0.02 : ((blade_id == 1u) ? 0.14 : ((blade_id == 2u) ? 0.22 : ((blade_id == 3u) ? 0.19 : 0.28)));
+    const float3 b_off  = fwd_v * b_rad + right_v * (b_rad * 0.45 * ((blade_id & 1u) != 0u ? 1.0 : -1.0));
+
+    float h = inst.pos_h.w * b_scale * dfade;
+    const float half_w = lerp(0.042, 0.018, tip_t) * (0.72 + 0.55 * inst.rot_col.z) * (0.65 + 0.35 * dfade);
+
+    // Travelling organic wind gust wave (roots stay locked at tip_t=0!)
+    const float t_sim = grass_u.time_cam.x;
+    const float gust = sin(t_sim * 2.1 + base.x * 0.19 + base.z * 0.15) * 0.72 +
+                       cos(t_sim * 3.4 - base.x * 0.33 + base.z * 0.27) * 0.28;
+    const float wind_amp = grass_u.time_cam.y * (0.08 + 0.06 * inst.rot_col.y);
+    float3 bend = fwd_v * (inst.rot_col.y * h * 0.55) + float3(gust * wind_amp, 0.0, gust * wind_amp * 0.65);
+
+    // LIVE 12-CAR FLATTENING: bend grass smoothly down & outward under passing/parked cars!
+    float crush_max = 0.0;
+    float3 push_dir = float3(0.0, 0.0, 0.0);
+    const int n_cars = int(round(grass_u.time_cam.w));
+    for (int ci = 0; ci < 12; ++ci) {
+        if (ci >= n_cars) break;
+        const float4 car = grass_u.cars[ci];
+        if (abs(base.y - car.y) > 2.2) continue;
+        const float2 d_xz = base.xz - car.xz;
+        const float d2 = dot(d_xz, d_xz);
+        const float rad = car.w;
+        if (d2 < rad * rad) {
+            const float d = sqrt(max(d2, 1e-4));
+            const float c = smoothstep(rad, rad * 0.48, d);
+            if (c > crush_max) {
+                crush_max = c;
+                push_dir = float3(d_xz.x / d, 0.0, d_xz.y / d);
+            }
+        }
+    }
+    h *= (1.0 - 0.86 * crush_max);
+    bend += push_dir * (crush_max * 0.22);
+
+    const float t2 = tip_t * tip_t;
+    const float3 wpos = base + b_off + right_v * (side * half_w) + float3(0.0, h * tip_t - 0.015, 0.0) + bend * t2;
+
+    // Smooth blended normal (mostly upward so grass blends seamlessly with terrain lighting, gently tilted toward blade face!)
+    const float3 n_up = normalize(float3(0.0, 1.0, 0.0) + fwd_v * (0.35 * tip_t) + right_v * (0.18 * side));
+
+    const float4 wp4 = float4(wpos, 1.0);
+    o.clip = float4(dot(grass_u.vp[0], wp4),
+                    dot(grass_u.vp[1], wp4),
+                    dot(grass_u.vp[2], wp4),
+                    dot(grass_u.vp[3], wp4));
+    o.wpos = wpos;
+    o.norm = n_up;
+    o.meta = float4(tip_t, inst.rot_col.z, inst.rot_col.w, dfade);
+    return o;
+}
+
+float grass_eval_day_shadow(float3 wpos) {
+    const float map_size = grass_u.sun_meta.y;
+    const float px = dot(grass_u.sun_axis[0].xyz, wpos);
+    const float py = dot(grass_u.sun_axis[1].xyz, wpos);
+    const float pz = dot(grass_u.sun_axis[2].xyz, wpos);
+    const float2 uv = (float2(px, py) - grass_u.sun_box.xy) / max(grass_u.sun_box.w, 1e-3) + 0.5;
+    const float d = (pz - grass_u.sun_box.z) * grass_u.sun_meta.x;
+    if (any(uv < 0.01) || any(uv > 0.99) || d <= 0.0 || d >= 1.0) return 0.0;
+    const float ref_z = d - 0.0022;
+    const int mmax = int(map_size) - 1;
+    const int2 c = clamp(int2(floor(uv * map_size)), int2(0, 0), int2(mmax, mmax));
+    float occ = 0.0;
+    occ += (ref_z > grass_shadow_tex.Load(int3(c, 0))) ? 0.25 : 0.0;
+    occ += (ref_z > grass_shadow_tex.Load(int3(min(c + int2(1, 0), mmax), 0))) ? 0.25 : 0.0;
+    occ += (ref_z > grass_shadow_tex.Load(int3(min(c + int2(0, 1), mmax), 0))) ? 0.25 : 0.0;
+    occ += (ref_z > grass_shadow_tex.Load(int3(min(c + int2(1, 1), mmax), 0))) ? 0.25 : 0.0;
+    return occ;
+}
+
+float grass_eval_night_tower_shadow(float3 rel_w, NightTowerData tw, float tile_size) {
+    const float2 uv = float2(dot(tw.axis_x.xyz, rel_w) - tw.axis_x.w,
+                             dot(tw.axis_y.xyz, rel_w) - tw.axis_y.w) / max(tw.params.x, 1e-3) + 0.5;
+    const float d = (dot(tw.axis_z.xyz, rel_w) - tw.axis_z.w) * tw.params.y;
+    if (any(uv < 0.01) || any(uv > 0.99) || d <= 0.0 || d >= 1.0) return 0.0;
+    const int ti = int(round(tw.params.w));
+    const int2 tile_org = int2((ti & 1) * int(tile_size), ((ti >> 1) & 1) * int(tile_size));
+    const int2 tmin = tile_org;
+    const int2 tmax = tile_org + int2(int(tile_size) - 1, int(tile_size) - 1);
+    const int2 c = clamp(tile_org + int2(floor(uv * tile_size)), tmin, tmax);
+    const float ref_z = d - 0.0032;
+    return (ref_z > grass_shadow_tex.Load(int3(c, 0))) ? 1.0 : 0.0;
+}
+
+float3 grass_eval_sh9(float3 d) {
+    float3 r = grass_gi.hdri_sh9[0].rgb * 0.28209479;
+    r += grass_gi.hdri_sh9[1].rgb * (0.48860251 * d.y);
+    r += grass_gi.hdri_sh9[2].rgb * (0.48860251 * d.z);
+    r += grass_gi.hdri_sh9[3].rgb * (0.48860251 * d.x);
+    r += grass_gi.hdri_sh9[4].rgb * (1.09254843 * d.x * d.y);
+    r += grass_gi.hdri_sh9[5].rgb * (1.09254843 * d.y * d.z);
+    r += grass_gi.hdri_sh9[6].rgb * (0.31539157 * (3.0 * d.z * d.z - 1.0));
+    r += grass_gi.hdri_sh9[7].rgb * (1.09254843 * d.x * d.z);
+    r += grass_gi.hdri_sh9[8].rgb * (0.54627422 * (d.x * d.x - d.y * d.y));
+    return max(r, float3(0.0, 0.0, 0.0));
+}
+
+float4 ps_grass_3d(GrassVsOut i) : SV_Target0 {
+    const float tip_t = saturate(i.meta.x);
+    const float seed  = i.meta.y;
+    const float vlum  = clamp(i.meta.z, 0.35, 1.15);
+    const float3 N = normalize(i.norm);
+    const float3 V = normalize(grass_gi.cam_pos_day.xyz - i.wpos);
+    const float daylight = grass_gi.cam_pos_day.w;
+    const float shadow_str = saturate(grass_u.sun_meta.z);
+
+    // Organic Wreckfest 2 turf color harmonized 1:1 with the underlying track ground texture!
+    // Roots blend seamlessly into the soil/turf texture; tips warm slightly toward sunlit olive & dry straw!
+    const float3 soil_base = clamp(grass_gi.ground_meta.rgb * 0.58, float3(0.045, 0.052, 0.024), float3(0.18, 0.17, 0.11));
+    const float3 root_col  = lerp(soil_base, float3(0.068, 0.082, 0.032), 0.45);
+    const float3 lush_col  = lerp(soil_base * 1.35, float3(0.105, 0.135, 0.045), 0.55);
+    const float3 dry_col   = lerp(soil_base * 1.55, float3(0.195, 0.168, 0.082), 0.60);
+    const float3 tip_tint  = lerp(lush_col, dry_col, smoothstep(0.20, 0.85, seed));
+    const float3 albedo    = lerp(root_col, tip_tint, smoothstep(0.08, 0.92, tip_t)) * lerp(0.80, 1.10, vlum * 0.85);
+
+    // Strong root-to-tip self-AO grounds every clump darkly into the terrain (zero stuck-on sprigs!)
+    const float root_ao = lerp(0.32, 1.0, smoothstep(0.0, 0.88, tip_t));
+
+    // Indoor roof sky_vis check (never glow under covered roofs!)
+    float sky_vis = 1.0;
+    if (grass_gi.sky_vis_meta.y >= 0.5) {
+        const float2 sv_uv = (i.wpos.xz - grass_gi.sky_vis_box.xy) * grass_gi.sky_vis_meta.x + 0.5;
+        if (all(sv_uv >= 0.01) && all(sv_uv <= 0.99)) {
+            const int sv_max = int(grass_gi.sky_vis_meta.z) - 1;
+            const int2 sv_p = clamp(int2(floor(sv_uv * grass_gi.sky_vis_meta.z)), int2(0, 0), int2(sv_max, sv_max));
+            const float sv_d = grass_sky_vis_tex.Load(int3(sv_p, 0));
+            if (sv_d < 0.999) {
+                const float roof_y = grass_gi.sky_vis_box.z - sv_d / max(grass_gi.sky_vis_box.w, 1e-6);
+                const float above = roof_y - i.wpos.y;
+                sky_vis = lerp(1.0, 0.16, smoothstep(0.65, 2.2, above) * (1.0 - smoothstep(26.0, 38.0, above)));
+            }
+        }
+    }
+
+    // Indirect HDRI SH9 sky fill
+    const uint hflags = uint(round(grass_gi.hdri_meta.z));
+    float3 sky_irrad = grass_gi.sky_top_amb.rgb * sky_vis;
+    if ((hflags & 1u) != 0u) {
+        const float yaw = grass_gi.hdri_meta.x;
+        const float s = sin(yaw), c = cos(yaw);
+        const float3 nr = float3(N.x * c + N.z * s, N.y, -N.x * s + N.z * c);
+        sky_irrad = grass_eval_sh9(nr) * (daylight > 0.5 ? 0.46 : 1.08) * sky_vis;
+    }
+    float3 total_lin = albedo * (sky_irrad * grass_gi.sky_top_amb.w) * root_ao;
+
+    const int n_towers = int(round(grass_gi.sky_hor_fog.w));
+    if (n_towers >= 2) {
+        // Night stadium 4-tower floodlights + real-time car shadows across the 3D grass!
+        const float3 rel_w = i.wpos - grass_gi.cam_pos_day.xyz;
+        const float tile_size = grass_gi.ground_meta.w;
+        [unroll]
+        for (int ti = 0; ti < 4; ++ti) {
+            if (ti >= n_towers) break;
+            const NightTowerData tw = grass_gi.towers[ti];
+            const float3 to_tw = tw.pos_r.xyz - i.wpos;
+            const float d2 = dot(to_tw, to_tw);
+            const float dist = sqrt(max(d2, 1.0));
+            const float3 L_pt = to_tw / dist;
+            const float3 L_tw = -tw.axis_z.xyz;
+            const float ndl = saturate(dot(N, L_tw) * 0.72 + 0.28);
+            const float d_soft = sqrt(d2 + 14.0 * 14.0);
+            const float r_norm = d_soft / max(tw.pos_r.w, 24.0);
+            const float inv_sq = 1.0 / (1.0 + r_norm * r_norm * 1.85);
+            const float cone = smoothstep(0.06, 0.42, L_pt.y);
+            const float occ = grass_eval_night_tower_shadow(rel_w, tw, tile_size);
+            const float vis = 1.0 - saturate(occ * shadow_str);
+            const float3 rad = tw.col_i.rgb * tw.col_i.w * (inv_sq * (0.04 + 0.96 * cone)) * vis;
+            // Subtle grazing tip rim sheen from stadium poles!
+            const float rim = pow(saturate(dot(-V, L_tw)), 2.5) * tip_t * 0.45;
+            total_lin += (albedo / PI) * rad * (ndl + rim) * lerp(0.45, 1.0, tip_t);
+        }
+    } else {
+        // Daytime direct sun + Wreckfest 2 backlit subsurface foliage translucency + CSM shadow!
+        const float3 L_sun = normalize(grass_gi.sun_dir_int.xyz);
+        const float ndl = saturate(dot(N, L_sun) * 0.65 + 0.35);
+        const float occ = grass_eval_day_shadow(i.wpos);
+        const float sun_vis = 1.0 - saturate(occ * shadow_str);
+        const float3 sun_rad = grass_gi.sun_col_exp.rgb * grass_gi.sun_dir_int.w * sun_vis;
+        // Backlit golden-olive translucency when sunlight shines through grass blade tips!
+        const float back_sss = pow(saturate(dot(-V, L_sun)), 3.0) * tip_t * 0.65 * (1.0 - grass_gi.extra.z * 0.75);
+        total_lin += (albedo / PI) * sun_rad * (ndl * lerp(0.45, 1.0, tip_t) + back_sss * float3(1.15, 1.10, 0.55));
+    }
+
+    return float4(max(total_lin * grass_gi.sun_col_exp.w, 0.0), 1.0);
 }

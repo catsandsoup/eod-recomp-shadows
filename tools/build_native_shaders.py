@@ -57,6 +57,8 @@ SUN_ENTRIES = [
     ("ps_bloom_downsample", "ps"),
     ("ps_bloom_upsample", "ps"),
     ("ps_hdr_tonemap", "ps"),
+    ("vs_grass_3d", "vs"),
+    ("ps_grass_3d", "ps"),
 ]
 MENU_SRC = os.path.join(ROOT, "runtime", "render", "menu_model.hlsl")
 MENU_OUT = os.path.join(ROOT, "runtime", "render", "menu_model_spv.inc")

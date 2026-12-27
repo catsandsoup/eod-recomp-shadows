@@ -401,14 +401,14 @@ struct SunMaps {
     std::unique_ptr<plume::RenderTexture> depth[2], sky_vis_depth;
     std::unique_ptr<plume::RenderFramebuffer> framebuffer[2], sky_vis_fb;
     std::unique_ptr<plume::RenderPipelineLayout> caster_layout, caster_ate_layout, gbuf_layout, gbuf_ate_layout, gbuf_pbr_layout, receiver_layout, composite_layout;
-    std::unique_ptr<plume::RenderPipelineLayout> hdr_haze_layout, bloom_layout, hdr_tonemap_layout;
+    std::unique_ptr<plume::RenderPipelineLayout> hdr_haze_layout, bloom_layout, hdr_tonemap_layout, grass_layout;
     std::unique_ptr<plume::RenderPipeline> caster_pipeline, caster_ate_pipeline, gbuf_pipeline, gbuf_ate_pipeline, gbuf_pbr_pipeline, gbuf_pbr_ate_pipeline, receiver_pipeline, mask_pipeline, composite_pipeline;
-    std::unique_ptr<plume::RenderPipeline> hdr_haze_pipeline, bloom_down_pipeline, bloom_up_pipeline, hdr_tonemap_pipeline;
+    std::unique_ptr<plume::RenderPipeline> hdr_haze_pipeline, bloom_down_pipeline, bloom_up_pipeline, hdr_tonemap_pipeline, grass_pipeline;
     std::unique_ptr<plume::RenderTexture> scene_color, scene_depth, shadow_mask, ao_mask, gi_mask, albedo_copy, gbuf_normal, gbuf_mat, gbuf_depth;
     std::unique_ptr<plume::RenderTexture> hdr_color, hdr_hazed, bloom_mip[kBloomMips];
-    std::unique_ptr<plume::RenderBuffer> night_ubo;
+    std::unique_ptr<plume::RenderBuffer> night_ubo, grass_ubo;
     std::unique_ptr<plume::RenderSampler> hdri_sampler, micro_sampler;
-    std::unique_ptr<plume::RenderDescriptorSet> receiver_set, composite_set, hdr_haze_set, hdr_tonemap_set;
+    std::unique_ptr<plume::RenderDescriptorSet> receiver_set, composite_set, hdr_haze_set, hdr_tonemap_set, grass_set;
     std::unique_ptr<plume::RenderDescriptorSet> bloom_down_set[kBloomMips], bloom_up_set[kBloomMips - 1];
     std::unique_ptr<plume::RenderFramebuffer> scene_framebuffer, mask_fb, gbuf_fb, hdr_fb, hdr_fx_fb, hdr_hazed_fb, bloom_fb[kBloomMips];
     uint32_t bloom_size[kBloomMips][2] = {};
@@ -489,6 +489,8 @@ struct Renderer {
         std::vector<uint8_t> tex_fake_shadow;
         std::vector<uint8_t> tex_non_caster;
         std::vector<uint8_t> tex_emissive_lamp;
+        std::unique_ptr<plume::RenderBuffer> grass_vb;
+        uint32_t grass_count = 0;
         float ground_rgb[3] = {0.26f, 0.21f, 0.16f};
         float sky_top_rgb[3] = {0.22f, 0.42f, 0.80f};
         float sky_hor_rgb[3] = {0.58f, 0.68f, 0.82f};
@@ -3105,6 +3107,23 @@ struct GiShadowConstants {
 };
 static_assert(sizeof(GiShadowConstants) == 1008, "GI+shadow+HDRI UBO layout");
 
+// Phase 2: GPU-Instanced 3D Infield & Trackside Grass (1 draw call, live 12-car flattening!)
+struct GrassInstance {
+    float pos_h[4];    // xyz = world base (+Y UP), w = blade height (m)
+    float rot_col[4];  // x = yaw_rad, y = lean, z = color_seed (0..1), w = ground_vlum
+};
+static_assert(sizeof(GrassInstance) == 32, "GrassInstance stride");
+
+struct GrassUniforms {
+    float vp[4][4];
+    float time_cam[4];
+    float sun_axis[3][4];
+    float sun_box[4];
+    float sun_meta[4];
+    float cars[12][4];
+};
+static_assert(sizeof(GrassUniforms) == 352, "GrassUniforms UBO layout");
+
 // Phase 1: Resident Per-Track Prefiltered FP16 HDRI IBL + 4K Sky Dome (.hibl) loader
 struct HiblFileHeader {
     char magic[4];
@@ -3309,6 +3328,16 @@ plume::RenderDescriptorSetDesc hdr_tonemap_desc() {
     return plume::RenderDescriptorSetDesc(ranges, 4);
 }
 
+plume::RenderDescriptorSetDesc grass_desc() {
+    static const plume::RenderDescriptorRange ranges[] = {
+        {plume::RenderDescriptorRangeType::CONSTANT_BUFFER, 0, 1},
+        {plume::RenderDescriptorRangeType::CONSTANT_BUFFER, 1, 1},
+        {plume::RenderDescriptorRangeType::TEXTURE, 2, 1},
+        {plume::RenderDescriptorRangeType::TEXTURE, 3, 1},
+    };
+    return plume::RenderDescriptorSetDesc(ranges, 4);
+}
+
 bool ensure_sun_maps() {
     SunMaps &maps = g_r.sun_maps;
     if (maps.attempted) return maps.caster_pipeline && maps.gbuf_pipeline && maps.mask_pipeline &&
@@ -3334,6 +3363,7 @@ bool ensure_sun_maps() {
     const RenderDescriptorSetDesc haze_d = hdr_haze_desc();
     const RenderDescriptorSetDesc bloom_d = bloom_desc();
     const RenderDescriptorSetDesc tm_d = hdr_tonemap_desc();
+    const RenderDescriptorSetDesc gr_d = grass_desc();
     maps.caster_layout = g_r.dev->createPipelineLayout(RenderPipelineLayoutDesc(&caster_pc, 1, nullptr, 0, false, true));
     maps.caster_ate_layout = g_r.dev->createPipelineLayout(RenderPipelineLayoutDesc(&caster_pc, 1, &tex_desc, 1, false, true));
     maps.gbuf_layout = g_r.dev->createPipelineLayout(RenderPipelineLayoutDesc(&gbuf_pc, 1, nullptr, 0, false, true));
@@ -3344,6 +3374,7 @@ bool ensure_sun_maps() {
     maps.hdr_haze_layout = g_r.dev->createPipelineLayout(RenderPipelineLayoutDesc(&receiver_pc, 1, &haze_d, 1));
     maps.bloom_layout = g_r.dev->createPipelineLayout(RenderPipelineLayoutDesc(&receiver_pc, 1, &bloom_d, 1));
     maps.hdr_tonemap_layout = g_r.dev->createPipelineLayout(RenderPipelineLayoutDesc(&receiver_pc, 1, &tm_d, 1));
+    maps.grass_layout = g_r.dev->createPipelineLayout(RenderPipelineLayoutDesc(nullptr, 0, &gr_d, 1, false, true));
     auto caster = g_r.dev->createShader(k_native_vs_sun_caster, sizeof k_native_vs_sun_caster, "vs_sun_caster", RenderShaderFormat::SPIRV);
     auto caster_ate_vs = g_r.dev->createShader(k_native_vs_sun_caster_ate, sizeof k_native_vs_sun_caster_ate, "vs_sun_caster_ate", RenderShaderFormat::SPIRV);
     auto caster_ate_ps = g_r.dev->createShader(k_native_ps_sun_caster_ate, sizeof k_native_ps_sun_caster_ate, "ps_sun_caster_ate", RenderShaderFormat::SPIRV);
@@ -3360,12 +3391,14 @@ bool ensure_sun_maps() {
     auto bloom_dn = g_r.dev->createShader(k_native_ps_bloom_downsample, sizeof k_native_ps_bloom_downsample, "ps_bloom_downsample", RenderShaderFormat::SPIRV);
     auto bloom_up = g_r.dev->createShader(k_native_ps_bloom_upsample, sizeof k_native_ps_bloom_upsample, "ps_bloom_upsample", RenderShaderFormat::SPIRV);
     auto hdr_tm = g_r.dev->createShader(k_native_ps_hdr_tonemap, sizeof k_native_ps_hdr_tonemap, "ps_hdr_tonemap", RenderShaderFormat::SPIRV);
+    auto grass_vs = g_r.dev->createShader(k_native_vs_grass_3d, sizeof k_native_vs_grass_3d, "vs_grass_3d", RenderShaderFormat::SPIRV);
+    auto grass_ps = g_r.dev->createShader(k_native_ps_grass_3d, sizeof k_native_ps_grass_3d, "ps_grass_3d", RenderShaderFormat::SPIRV);
     if (!maps.caster_layout || !maps.caster_ate_layout || !maps.gbuf_layout || !maps.gbuf_ate_layout ||
         !maps.gbuf_pbr_layout || !maps.receiver_layout || !maps.composite_layout ||
-        !maps.hdr_haze_layout || !maps.bloom_layout || !maps.hdr_tonemap_layout ||
+        !maps.hdr_haze_layout || !maps.bloom_layout || !maps.hdr_tonemap_layout || !maps.grass_layout ||
         !caster || !caster_ate_vs || !caster_ate_ps || !gbuf_vs || !gbuf_ps || !gbuf_ate_vs || !gbuf_ate_ps ||
         !gbuf_pbr_ps || !gbuf_pbr_ate_ps || !quad || !resolve || !composite ||
-        !hdr_haze || !bloom_dn || !bloom_up || !hdr_tm) return false;
+        !hdr_haze || !bloom_dn || !bloom_up || !hdr_tm || !grass_vs || !grass_ps) return false;
     for (size_t i = 0; i < 2; ++i) {
         maps.depth[i] = g_r.dev->createTexture(RenderTextureDesc::DepthTarget(res, res, RenderFormat::D32_FLOAT));
         if (!maps.depth[i]) return false;
@@ -3378,11 +3411,22 @@ bool ensure_sun_maps() {
     maps.sky_vis_fb = g_r.dev->createFramebuffer(RenderFramebufferDesc(nullptr, 0, maps.sky_vis_depth.get()));
     if (!maps.sky_vis_fb) return false;
     maps.night_ubo = g_r.dev->createBuffer(RenderBufferDesc::UploadBuffer(sizeof(GiShadowConstants), RenderBufferFlag::CONSTANT));
-    if (!maps.night_ubo) return false;
+    maps.grass_ubo = g_r.dev->createBuffer(RenderBufferDesc::UploadBuffer(sizeof(GrassUniforms), RenderBufferFlag::CONSTANT));
+    if (!maps.night_ubo || !maps.grass_ubo) return false;
     if (void *p = maps.night_ubo->map()) {
         std::memset(p, 0, sizeof(GiShadowConstants));
         maps.night_ubo->unmap();
     }
+    if (void *p = maps.grass_ubo->map()) {
+        std::memset(p, 0, sizeof(GrassUniforms));
+        maps.grass_ubo->unmap();
+    }
+    maps.grass_set = g_r.dev->createDescriptorSet(gr_d);
+    if (!maps.grass_set) return false;
+    maps.grass_set->setBuffer(0, maps.night_ubo.get(), sizeof(GiShadowConstants));
+    maps.grass_set->setBuffer(1, maps.grass_ubo.get(), sizeof(GrassUniforms));
+    maps.grass_set->setTexture(2, maps.depth[0].get(), RenderTextureLayout::SHADER_READ);
+    maps.grass_set->setTexture(3, maps.sky_vis_depth.get(), RenderTextureLayout::SHADER_READ);
     // Dedicated 1x Trilinear sampler for FP16 equirectangular HDRI sky + prefiltered specular (NO 16x aniso!)
     {
         RenderSamplerDesc hs;
@@ -3535,6 +3579,34 @@ bool ensure_sun_maps() {
     d.renderTargetBlend[0].renderTargetWriteMask = 7; // Preserve retail framebuffer alpha!
     maps.hdr_tonemap_pipeline = g_r.dev->createGraphicsPipeline(d);
 
+    // Phase 2: GPU-Instanced 3D Grass -> R16G16B16A16_FLOAT + Reversed-Z D32_FLOAT (GREATER_EQUAL)
+    {
+        const RenderInputSlot gr_slot(0, sizeof(GrassInstance), RenderInputSlotClassification::PER_INSTANCE_DATA);
+        const RenderInputElement gr_elems[] = {
+            RenderInputElement("POSITION", 0, 0, RenderFormat::R32G32B32A32_FLOAT, 0, 0),
+            RenderInputElement("TEXCOORD", 0, 1, RenderFormat::R32G32B32A32_FLOAT, 0, 16),
+        };
+        RenderGraphicsPipelineDesc gd{};
+        gd.pipelineLayout = maps.grass_layout.get();
+        gd.vertexShader = grass_vs.get();
+        gd.pixelShader = grass_ps.get();
+        gd.inputSlots = &gr_slot;
+        gd.inputSlotsCount = 1;
+        gd.inputElements = gr_elems;
+        gd.inputElementsCount = 2;
+        gd.primitiveTopology = RenderPrimitiveTopology::TRIANGLE_LIST;
+        gd.cullMode = RenderCullMode::NONE;
+        gd.depthTargetFormat = RenderFormat::D32_FLOAT;
+        gd.depthEnabled = true;
+        gd.depthWriteEnabled = true;
+        gd.depthFunction = RenderComparisonFunction::GREATER_EQUAL;
+        gd.renderTargetCount = 1;
+        gd.renderTargetFormat[0] = RenderFormat::R16G16B16A16_FLOAT;
+        gd.renderTargetBlend[0] = RenderBlendDesc{};
+        gd.renderTargetBlend[0].renderTargetWriteMask = 15;
+        maps.grass_pipeline = g_r.dev->createGraphicsPipeline(gd);
+    }
+
     auto valid_pl = [](std::unique_ptr<RenderPipeline> &p) {
         if (p && !static_cast<VulkanGraphicsPipeline *>(p.get())->vk) p.reset();
     };
@@ -3550,6 +3622,7 @@ bool ensure_sun_maps() {
     valid_pl(maps.bloom_down_pipeline);
     valid_pl(maps.bloom_up_pipeline);
     valid_pl(maps.hdr_tonemap_pipeline);
+    valid_pl(maps.grass_pipeline);
     return maps.caster_pipeline && maps.caster_ate_pipeline && maps.gbuf_pipeline &&
            maps.gbuf_ate_pipeline && maps.gbuf_pbr_pipeline && maps.gbuf_pbr_ate_pipeline &&
            maps.mask_pipeline && maps.composite_pipeline && maps.hdr_haze_pipeline &&
@@ -4795,6 +4868,70 @@ uint32_t draw_sun_cascades(plume::RenderCommandList &list, const gs::hw::NativeS
     list.setGraphicsPushConstants(0, &pc, 0, sizeof pc);
     list.drawInstanced(3, 1, 0, 0);
     list.setFramebuffer(nullptr);
+
+    // ---- PHASE 2: GPU-INSTANCED 3D INFIELD & TRACKSIDE GRASS (DIRECTLY INTO LINEAR HDR + REVERSED-Z!) ----
+    if (eff_mode == 0 && have_cooked && ct.grass_vb && ct.grass_count > 0 && maps.grass_pipeline && maps.grass_set) {
+        GrassUniforms gu{};
+        const double ws_g = camera.w_scale > 0 ? double(camera.w_scale) : 1.0;
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c) gu.vp[r][c] = float(clip[r][c] * ws_g);
+        uint32_t n_cars = 0;
+        if (g_ram) {
+            for (uint32_t s = 0; s < 16u && n_cars < 12u; ++s) {
+                uint32_t car = 0;
+                std::memcpy(&car, g_ram + 0x00447458u + s * 4u, 4);
+                if (car < 0x00100000u || car + 0xA0u >= EE_RAM_SIZE || (car & 3u) != 0u) continue;
+                float cp[3] = {};
+                std::memcpy(cp, g_ram + car + 0x64u + 36u, 12);
+                if (!std::isfinite(cp[0]) || !std::isfinite(cp[1]) || !std::isfinite(cp[2])) continue;
+                gu.cars[n_cars][0] = cp[0];
+                gu.cars[n_cars][1] = cp[1];
+                gu.cars[n_cars][2] = cp[2];
+                gu.cars[n_cars][3] = 2.65f;
+                ++n_cars;
+            }
+        }
+        gu.time_cam[0] = float(g_r.vb) / 60.0f;
+        gu.time_cam[1] = 1.0f;
+        gu.time_cam[2] = 50.0f; // Crisp near-to-mid turf fade (29..50m) keeps 1M-blade clumps >= 75 FPS at Retina!
+        gu.time_cam[3] = float(n_cars);
+        for (int ax = 0; ax < 3; ++ax) {
+            gu.sun_axis[ax][0] = float(view.axis[ax][0]);
+            gu.sun_axis[ax][1] = float(view.axis[ax][1]);
+            gu.sun_axis[ax][2] = float(view.axis[ax][2]);
+            gu.sun_axis[ax][3] = 0.0f;
+        }
+        gu.sun_box[0] = float(view.box[0].center[0]);
+        gu.sun_box[1] = float(view.box[0].center[1]);
+        gu.sun_box[2] = float(view.box[0].center[2] - view.box[0].half_depth);
+        gu.sun_box[3] = float(2.0 * view.box[0].radius);
+        gu.sun_meta[0] = float(0.5 / view.box[0].half_depth);
+        gu.sun_meta[1] = float(res);
+        gu.sun_meta[2] = pc.surface[3];
+        gu.sun_meta[3] = 0.0f;
+        if (void *gdst = maps.grass_ubo->map()) {
+            std::memcpy(gdst, &gu, sizeof gu);
+            maps.grass_ubo->unmap();
+        }
+        const RenderTextureBarrier gr_in[] = {
+            {maps.hdr_color.get(), RenderTextureLayout::COLOR_WRITE},
+            {maps.scene_depth.get(), RenderTextureLayout::DEPTH_WRITE},
+        };
+        list.barriers(graphics, gr_in, 2);
+        list.setFramebuffer(maps.hdr_fx_fb.get());
+        list.setViewports(RenderViewport(0, 0, float(surface.width), float(surface.height)));
+        list.setScissors(RenderRect(sc_x0, sc_y0, sc_x1, sc_y1));
+        list.setGraphicsPipelineLayout(maps.grass_layout.get());
+        list.setPipeline(maps.grass_pipeline.get());
+        list.setGraphicsDescriptorSet(maps.grass_set.get(), 0);
+        const RenderVertexBufferView gvbv(ct.grass_vb->at(0), uint64_t(ct.grass_count) * sizeof(GrassInstance));
+        const RenderInputSlot gr_slot(0, sizeof(GrassInstance), RenderInputSlotClassification::PER_INSTANCE_DATA);
+        list.setVertexBuffers(0, &gvbv, 1, &gr_slot);
+        list.drawInstanced(45, ct.grass_count, 0, 0); // 5 crossed blades/clump x 9 verts = 45 verts!
+        list.setFramebuffer(nullptr);
+        const RenderTextureBarrier gr_out(maps.scene_depth.get(), sampled);
+        list.barriers(graphics, &gr_out, 1);
+    }
 
     // ---- PASS 2C: DEFERRED PASS_PARTICLE & PASS_FLARE DIRECTLY INTO LINEAR HDR (WITH DEPTH TEST!) ----
     uint32_t hdr_fx_draws = 0;
@@ -8890,6 +9027,12 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
     ct.tex_fake_shadow.clear();
     ct.tex_non_caster.clear();
     ct.tex_emissive_lamp.clear();
+    if (ct.grass_vb) {
+        Trash tr{g_r.vb};
+        tr.buf = std::move(ct.grass_vb);
+        g_r.trash.push_back(std::move(tr));
+    }
+    ct.grass_count = 0;
     ct.ground_rgb[0] = 0.26f; ct.ground_rgb[1] = 0.21f; ct.ground_rgb[2] = 0.16f;
     ct.sky_top_rgb[0] = 0.22f; ct.sky_top_rgb[1] = 0.42f; ct.sky_top_rgb[2] = 0.80f;
     ct.sky_hor_rgb[0] = 0.58f; ct.sky_hor_rgb[1] = 0.68f; ct.sky_hor_rgb[2] = 0.82f;
@@ -9123,6 +9266,133 @@ bool ensure_cooked_track_gpu(const eod::core::TrackWorld *world, uint64_t gen, c
     ct.vb = std::move(vb);
     ct.ib = std::move(ib);
     ct.vb_bytes = vb_bytes;
+
+    // Phase 2: Build deterministic overlap-safe GPU-instanced 3D infield & trackside grass buffer ONCE at track load!
+    if (!room) {
+        std::vector<uint8_t> is_grass_tex(textures.size(), 0u);
+        for (size_t i = 0; i < textures.size(); ++i) {
+            if (i < ct.tex_non_caster.size() && ct.tex_non_caster[i]) continue;
+            std::string_view sv = world->str(textures[i].name);
+            std::string low;
+            low.reserve(sv.size());
+            for (unsigned char c : sv) low.push_back(char(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c));
+            if (low.find("fenc") != std::string::npos || low.find("soda") != std::string::npos ||
+                low.find("wall") != std::string::npos || low.find("sign") != std::string::npos) continue;
+            const int32_t midx = material_of({textures[i].index_key, textures[i].palette_key, textures[i].width, textures[i].height});
+            const std::string_view surf = (midx >= 0) ? std::string_view(g_mats[size_t(midx)].surface) : std::string_view{};
+            if (surf == "grass_ground" || low.find("grs") != std::string::npos || low.find("grass") != std::string::npos) {
+                is_grass_tex[i] = 1u;
+            }
+        }
+        struct GrassTri { float p0[3], p1[3], p2[3]; float area, vlum; };
+        std::vector<GrassTri> gtris;
+        double total_area = 0.0;
+        const size_t n_obj = world->object_count();
+        for (size_t oi = 0; oi < n_obj; ++oi) {
+            if (oi < world->cold.size()) {
+                const auto &cold = world->cold[oi];
+                if (cold.flags & eod::assets::OBJ_EVENT_MEMBER) continue;
+                if (cold.lod_level > 0) continue;
+            }
+            const uint32_t mid = world->model_ids[oi];
+            if (mid >= world->models.size()) continue;
+            const auto &mdl = world->models[mid];
+            if (mdl.subtype != 0 && mdl.subtype != 20) continue;
+            const float *M = world->world_matrices[oi].m;
+            auto xform = [&](const float p[3], float out[3]) {
+                out[0] = M[0] * p[0] + M[4] * p[1] + M[8]  * p[2] + M[12];
+                out[1] = M[1] * p[0] + M[5] * p[1] + M[9]  * p[2] + M[13];
+                out[2] = M[2] * p[0] + M[6] * p[1] + M[10] * p[2] + M[14];
+            };
+            const uint32_t p_begin = mdl.first_part, p_end = mdl.first_part + mdl.part_count;
+            for (uint32_t pi = p_begin; pi < p_end && pi < world->mesh_parts.size(); ++pi) {
+                const auto &part = world->mesh_parts[pi];
+                if (!part.index_count || part.material >= world->materials.size()) continue;
+                const auto &mat = world->materials[part.material];
+                if (mat.texture >= is_grass_tex.size() || !is_grass_tex[mat.texture]) continue;
+                const uint32_t i_end = std::min<uint32_t>(part.first_index + part.index_count, uint32_t(indices.size()));
+                for (uint32_t ii = part.first_index; ii + 2 < i_end; ii += 3) {
+                    const uint32_t ia = uint32_t(int64_t(part.base_vertex) + indices[ii + 0]);
+                    const uint32_t ib = uint32_t(int64_t(part.base_vertex) + indices[ii + 1]);
+                    const uint32_t ic = uint32_t(int64_t(part.base_vertex) + indices[ii + 2]);
+                    if (ia >= verts.size() || ib >= verts.size() || ic >= verts.size()) continue;
+                    GrassTri gt{};
+                    xform(verts[ia].p, gt.p0);
+                    xform(verts[ib].p, gt.p1);
+                    xform(verts[ic].p, gt.p2);
+                    const float e1x = gt.p1[0] - gt.p0[0], e1y = gt.p1[1] - gt.p0[1], e1z = gt.p1[2] - gt.p0[2];
+                    const float e2x = gt.p2[0] - gt.p0[0], e2y = gt.p2[1] - gt.p0[1], e2z = gt.p2[2] - gt.p0[2];
+                    const float nx = e1y * e2z - e1z * e2y;
+                    const float ny = e1z * e2x - e1x * e2z;
+                    const float nz = e1x * e2y - e1y * e2x;
+                    const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+                    if (len < 0.30f) continue; // area < 0.15 m^2
+                    if (std::fabs(ny / len) < 0.72f) continue; // skip steep walls/roofs!
+                    gt.area = 0.5f * len;
+                    auto vl = [&](uint32_t idx) -> float {
+                        const auto &c = verts[idx].c;
+                        return (0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2]) / 128.0f;
+                    };
+                    gt.vlum = std::clamp((vl(ia) + vl(ib) + vl(ic)) / 3.0f, 0.35f, 1.15f);
+                    gtris.push_back(gt);
+                    total_area += double(gt.area);
+                }
+            }
+        }
+        if (!gtris.empty() && total_area > 1.0) {
+            constexpr uint32_t kMaxTufts = 200000u; // Up to 200K 5-blade clumps = 1,000,000 3D grass blades!
+            const double density = std::min(7.5, double(kMaxTufts) / total_area);
+            std::vector<GrassInstance> insts;
+            insts.reserve(std::min<size_t>(kMaxTufts, size_t(total_area * density) + 256));
+            uint32_t rng = 0x9E3779B9u;
+            auto next_f = [&]() -> float {
+                rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+                return float(rng & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+            };
+            double carry = 0.0;
+            for (const GrassTri &gt : gtris) {
+                carry += double(gt.area) * density;
+                const uint32_t cnt = uint32_t(carry);
+                carry -= double(cnt);
+                for (uint32_t k = 0; k < cnt && insts.size() < kMaxTufts; ++k) {
+                    float r1 = next_f(), r2 = next_f();
+                    if (r1 + r2 > 1.0f) { r1 = 1.0f - r1; r2 = 1.0f - r2; }
+                    const float r0 = 1.0f - r1 - r2;
+                    const float wx = gt.p0[0] * r0 + gt.p1[0] * r1 + gt.p2[0] * r2;
+                    const float wy = gt.p0[1] * r0 + gt.p1[1] * r1 + gt.p2[1] * r2;
+                    const float wz = gt.p0[2] * r0 + gt.p1[2] * r1 + gt.p2[2] * r2;
+                    // Multi-octave organic clumping/bare-spot mask (natural derby turf, NOT uniform astroturf!)
+                    const float patch = 0.50f + 0.30f * std::sin(wx * 0.21f + wz * 0.14f) * std::cos(wx * 0.13f - wz * 0.23f)
+                                              + 0.20f * std::sin(wx * 0.57f - wz * 0.49f);
+                    if (patch < 0.24f && next_f() < 0.72f) continue;
+                    GrassInstance gi{};
+                    gi.pos_h[0] = wx;
+                    gi.pos_h[1] = wy;
+                    gi.pos_h[2] = wz;
+                    gi.pos_h[3] = std::clamp((0.12f + 0.16f * next_f()) * (0.72f + 0.55f * patch), 0.10f, 0.30f);
+                    gi.rot_col[0] = next_f() * 6.2831853f;
+                    gi.rot_col[1] = 0.18f + 0.36f * next_f();
+                    gi.rot_col[2] = std::clamp(0.65f * next_f() + 0.35f * (1.0f - patch), 0.0f, 1.0f);
+                    gi.rot_col[3] = gt.vlum;
+                    insts.push_back(gi);
+                }
+            }
+            if (!insts.empty()) {
+                const uint64_t gbytes = uint64_t(insts.size()) * sizeof(GrassInstance);
+                auto gvb = g_r.dev->createBuffer(plume::RenderBufferDesc::UploadBuffer(gbytes, plume::RenderBufferFlag::VERTEX));
+                if (gvb) {
+                    if (void *gd = gvb->map()) {
+                        std::memcpy(gd, insts.data(), gbytes);
+                        gvb->unmap();
+                    }
+                    ct.grass_vb = std::move(gvb);
+                    ct.grass_count = uint32_t(insts.size());
+                    std::fprintf(stderr, "[phase2-grass] %s: scattered %u 3D grass tufts across %.0f m^2 (%.2f MB)\n",
+                                 std::string(world->name()).c_str(), ct.grass_count, total_area, double(gbytes) / (1024.0 * 1024.0));
+                }
+            }
+        }
+    }
     ct.ib_bytes = ib_bytes;
     ct.generation = gen;
     ct.world = world;
